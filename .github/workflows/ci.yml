@@ -87,7 +87,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -110,13 +110,13 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       # The released action, not this PR's (try.yml tests that): the gate must not depend on the code it checks.
-      - uses: tinkworks/ci-setup@96630f5243da7eb4bdb554306fd09ac221162113 # v0.3.5
+      - uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # lock-rules compares a pull request's merge commit with its base
           skip: toolchain deps
           tools: lock-rules repo-rules
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
@@ -161,4 +161,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b
+        uses: tinkworks/ci-verdict/red-main@4bb40437b427968cd2a293a695e306f2c0616395
