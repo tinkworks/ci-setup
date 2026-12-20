@@ -99,6 +99,8 @@ jobs:
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
 
   # No compiling: dependencies, unused dependencies, workflows, shell, spelling.
