@@ -9,6 +9,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # No merge queue is on, but the required check `ci` must report if one is turned on: `ci-verdict workflows` checks it.
+  merge_group:
   workflow_dispatch:
     inputs:
       job:
@@ -125,6 +127,9 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
       - run: repo-rules check
+      # Every workflow that posts a required check runs on every event that needs it.
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - run: ci-verdict workflows
       - run: cargo deny --locked check
       # Shows the change, and fails on a changed checksum, which cargo-deny doesn't look for. Duplicates and sources
       # are cargo-deny's to judge.
@@ -146,11 +151,8 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts
-      - run: scripts/ci-result.sh
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
@@ -161,4 +163,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@4bb40437b427968cd2a293a695e306f2c0616395
+        uses: tinkworks/ci-verdict/red-main@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
