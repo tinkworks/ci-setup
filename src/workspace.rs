@@ -10,8 +10,13 @@
 //! checkout's file list. `unpack` extracts them and dates each tracked file whose content is the
 //! one the entry was built from to 2000-01-01, leaving changed and new files at the checkout's
 //! time, so cargo rebuilds only what they feed; a changed manifest, lockfile, `.cargo/` or
-//! toolchain extracts and dates nothing. `trim` removes the members' artifacts and everything else
-//! cargo's dependencies are not, so the dependencies' entry is saved clean.
+//! toolchain extracts and dates nothing. That is incremental cargo's own contract: a build script
+//! must declare what it reads. One step past it (#92): a package that has a build script or is a
+//! proc-macro and holds a change no unit of the entry records as an input keeps all its files at
+//! the checkout's time, so cargo builds it and what uses it again. The entry
+//! is extracted by the main restore's rules (`unpack::Stage`): no name and no link leads out of the
+//! target dir or into git's. `trim` removes the members' artifacts and everything else cargo's
+//! dependencies are not, so the dependencies' entry is saved clean.
 //!
 //! Exit codes are this step's own, as `recover`'s are its command's: 0 is done (including no entry
 //! to unpack, a manifest fallback and no target dir to trim), 1 is an operational failure (no
@@ -21,14 +26,17 @@
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, File, FileTimes};
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, BufReader, Read as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tar::{Archive, Builder, Entry, EntryType, Header};
+use tar::{Archive, Builder, EntryType, Header};
 
+use crate::gitdir;
+use crate::place::{Places, normal};
 use crate::say;
+use crate::unpack::Stage;
 
 /// Before any artifact: 2000-01-01 UTC, as the script dated unchanged files.
 const OLD: u64 = 946_684_800;
@@ -130,14 +138,18 @@ struct Members {
     old: BTreeSet<String>,
 }
 
-fn member_names() -> Result<Members, String> {
+fn metadata() -> Result<serde_json::Value, String> {
     let mut cargo = Command::new("cargo");
     cargo.args(["metadata", "--no-deps", "--format-version", "1", "--offline"]).stdin(Stdio::null());
     let out = cargo.output().map_err(|e| format!("cargo metadata: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo metadata: {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+fn member_names() -> Result<Members, String> {
+    let value = metadata()?;
     let packages = value.get("packages").and_then(serde_json::Value::as_array).ok_or("cargo metadata: no packages")?;
     let mut members = Members { packages: BTreeSet::new(), old: BTreeSet::new() };
     for package in packages {
@@ -374,7 +386,9 @@ fn append_entry(builder: &mut Builder<File>, target: &Path, rel: &Path) -> Resul
 }
 
 /// `unpack <dir>`: nothing without an entry, and nothing when a manifest, the lockfile, `.cargo/`
-/// or the toolchain changed; else the artifacts, and old dates on the files that did not.
+/// or the toolchain changed; else the artifacts, and old dates on the files that did not change,
+/// but for the files of a package that has a build script or is a proc-macro and holds a change
+/// no unit records as an input.
 fn unpack(dir: &Path) -> u8 {
     let tar_path = dir.join("ws.tar");
     let files_path = dir.join("files");
@@ -386,27 +400,58 @@ fn unpack(dir: &Path) -> u8 {
         Ok(text) => text.lines().map(ToOwned::to_owned).collect::<Vec<_>>(),
         Err(e) => return fail(format!("{}: {e}", files_path.display())),
     };
-    // Git is understood before anything is extracted or dated.
-    let (now, edited, tracked) = match (git_lines(&["ls-files", "-s"]), git_lines(&["ls-files", "-m"]), git_lines(&["ls-files"])) {
-        (Ok(now), Ok(edited), Ok(tracked)) => (now, edited, tracked),
-        (Err(e), ..) | (_, Err(e), _) | (_, _, Err(e)) => return fail(e),
+    let cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => return fail(format!("the current directory: {e}")),
+    };
+    let target = target_dir();
+    // Git is understood before anything is extracted or dated. A file git doesn't track is in
+    // neither commit and is never dated: it keeps its own time, the side cargo rebuilds on, and an
+    // untracked `Cargo.lock` is cargo's to resolve (its units' hashes carry the versions).
+    let lists = [&["ls-files", "-s"][..], &["ls-files", "-m"], &["ls-files"]];
+    let [now, edited, tracked] = match lists.map(git_lines) {
+        [Ok(now), Ok(edited), Ok(tracked)] => [now, edited, tracked],
+        [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => return fail(e),
     };
     let changed = changed_paths(&entry, &now, &edited);
     if changed.iter().any(|path| manifest_change(path)) {
         say::log("workspace-cache: a manifest, the lockfile, .cargo/ or the toolchain changed; the workspace builds in full");
         return 0;
     }
-    let target = target_dir();
-    if let Err(e) = fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display())) {
-        return fail(e);
+    // Beyond cargo's contract (#92): a build script or a proc-macro may read a file it doesn't
+    // declare. When such a package holds a change no unit records, none of its files is dated, so
+    // cargo builds it, runs its build script and builds what uses it again; the rest is reused.
+    let mut layout = None;
+    let mut kept = BTreeSet::new();
+    if !changed.is_empty() {
+        let found = metadata().and_then(|value| Layout::of(&value)).and_then(|found| Ok((recorded_inputs(&tar_path, &found)?, found)));
+        let (inputs, found) = match found {
+            Ok(found) => found,
+            Err(e) => return fail(e),
+        };
+        let unknown = changed.iter().map(|path| (path, normal(&cwd.join(path)))).filter(|(_, abs)| !traced(abs, &inputs));
+        for (path, abs) in unknown {
+            if let Some(package) = found.owner(&abs).filter(|package| package.runs_code)
+                && kept.insert(package.dir.clone())
+            {
+                say::log(&format!(
+                    "workspace-cache: {path} differs from the entry's commit and no unit records it, in {}, which has a build script or is a proc-macro: its files keep the checkout's time",
+                    package.name
+                ));
+            }
+        }
+        layout = Some(found);
     }
-    if let Err(e) = extract(&tar_path, &target) {
+    if let Err(e) = extract(&cwd, &tar_path, &target) {
         return fail(e);
     }
     let old = UNIX_EPOCH + Duration::from_secs(OLD);
     let changed: HashSet<&str> = changed.iter().map(String::as_str).collect();
+    let in_kept = |path: &str| {
+        layout.as_ref().and_then(|layout| layout.owner(&normal(&cwd.join(path)))).is_some_and(|package| kept.contains(&package.dir))
+    };
     for path in &tracked {
-        if changed.contains(path.as_str()) {
+        if changed.contains(path.as_str()) || (!kept.is_empty() && in_kept(path)) {
             continue;
         }
         let file = Path::new(path);
@@ -419,8 +464,167 @@ fn unpack(dir: &Path) -> u8 {
             return fail(e);
         }
     }
-    say::log(&format!("workspace-cache: restored; {} tracked files differ from the entry's commit", changed.len()));
+    say::log(&format!("workspace-cache: restored; {} files differ from the entry's commit", changed.len()));
     0
+}
+
+/// Where cargo puts the paths a unit records: rustc runs in the workspace root, so its dep-info's
+/// relative paths start there, and a build script's `rerun-if-changed` paths start at its package.
+struct Layout {
+    root: PathBuf,
+    packages: Vec<Package>,
+}
+
+/// A workspace member: its name, its directory, and whether it runs code of its own while it is
+/// built (a build script or a proc-macro).
+struct Package {
+    name: String,
+    dir: PathBuf,
+    runs_code: bool,
+}
+
+impl Layout {
+    fn of(metadata: &serde_json::Value) -> Result<Self, String> {
+        let root = metadata.get("workspace_root").and_then(serde_json::Value::as_str).ok_or("cargo metadata: no workspace_root")?;
+        let mut packages = Vec::new();
+        for package in metadata.get("packages").and_then(serde_json::Value::as_array).ok_or("cargo metadata: no packages")? {
+            let name = package.get("name").and_then(serde_json::Value::as_str);
+            let manifest = package.get("manifest_path").and_then(serde_json::Value::as_str);
+            let mut kinds = package
+                .get("targets")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|target| target.get("kind")?.as_array())
+                .flatten()
+                .filter_map(serde_json::Value::as_str);
+            let runs_code = kinds.any(|kind| kind == "custom-build" || kind == "proc-macro");
+            if let (Some(name), Some(dir)) = (name, manifest.and_then(|path| Path::new(path).parent())) {
+                packages.push(Package { name: name.to_owned(), dir: normal(dir), runs_code });
+            }
+        }
+        Ok(Self { root: normal(Path::new(root)), packages })
+    }
+
+    fn package(&self, name: &str) -> Option<&Package> {
+        self.packages.iter().find(|package| package.name == name)
+    }
+
+    /// The package a path belongs to: the innermost one whose directory holds it, as cargo
+    /// packages a nested member's files with that member only.
+    fn owner(&self, path: &Path) -> Option<&Package> {
+        self.packages.iter().filter(|package| path.starts_with(&package.dir)).max_by_key(|package| package.dir.components().count())
+    }
+}
+
+/// The inputs the entry's units record, as absolute paths: each rustc dep-info's sources and each
+/// build script's `rerun-if-changed` paths, from its fingerprint. A path the layout can't place,
+/// or a dep-info that isn't rustc's own, adds nothing, so the doubt falls on building in full.
+fn recorded_inputs(tar_path: &Path, layout: &Layout) -> Result<Vec<PathBuf>, String> {
+    let disk = |e: io::Error| format!("{}: {e}", tar_path.display());
+    let mut archive = Archive::new(BufReader::new(File::open(tar_path).map_err(disk)?));
+    let mut inputs = Vec::new();
+    for entry in archive.entries().map_err(disk)? {
+        let mut entry = entry.map_err(disk)?;
+        if entry.header().entry_type() != EntryType::Regular {
+            continue;
+        }
+        let path = entry.path().map_err(disk)?.into_owned();
+        let dep_info = path.extension().is_some_and(|ext| ext == "d");
+        let package = fingerprint_package(&path).filter(|_| path.extension().is_some_and(|ext| ext == "json"));
+        if !dep_info && package.is_none() {
+            continue;
+        }
+        // Dep-info and fingerprints are small; a large one is not cargo's.
+        let mut text = String::new();
+        if (&mut entry).take(1 << 24).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        if dep_info {
+            inputs.extend(dep_info_sources(&text, &path).into_iter().map(|source| normal(&layout.root.join(source))));
+        } else if let Some(member) = package.and_then(|name| layout.package(&name)) {
+            inputs.extend(rerun_if_changed(&text).into_iter().map(|source| normal(&member.dir.join(source))));
+        }
+    }
+    Ok(inputs)
+}
+
+/// Whether a path is a recorded input or in one: `rerun-if-changed` on a directory covers what is in it.
+fn traced(path: &Path, inputs: &[PathBuf]) -> bool {
+    inputs.iter().any(|input| path.starts_with(input))
+}
+
+/// The sources of a rustc dep-info file (`out: src/lib.rs src/a.rs`, a space escaped as `\ `), or
+/// none unless its first rule names the file itself at `own`, as rustc's always does: a `.d` a
+/// build script left in `OUT_DIR` (a C compiler's) lists files cargo doesn't watch.
+fn dep_info_sources(text: &str, own: &Path) -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut first = true;
+    for line in text.lines().filter(|line| !line.trim().is_empty() && !line.starts_with('#')) {
+        let words = make_words(line);
+        let Some(colon) = words.iter().position(|word| word.ends_with(':')) else { continue };
+        if first {
+            let out = words[0].trim_end_matches(':');
+            if colon != 0 || !Path::new(out).ends_with(own) {
+                return Vec::new();
+            }
+            first = false;
+        }
+        sources.extend(words.into_iter().skip(colon + 1));
+    }
+    sources
+}
+
+/// A line of a makefile rule split at its spaces, `\ ` being a space in a name.
+fn make_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => word.push(chars.next().unwrap_or(' ')),
+            ' ' | '\t' => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The package a fingerprint file belongs to: `.fingerprint/<package>-<16 hex>/…` up to cargo 1.99,
+/// `build/<package>/<16 hex>/fingerprint/…` from 1.100.
+fn fingerprint_package(path: &Path) -> Option<String> {
+    let parts: Vec<&str> = path.components().filter_map(|part| part.as_os_str().to_str()).collect();
+    parts
+        .windows(2)
+        .find_map(|pair| match pair {
+            [".fingerprint", unit] => unit.rsplit_once('-').filter(|(_, hash)| is_hash(hash)).map(|(name, _)| name.to_owned()),
+            _ => None,
+        })
+        .or_else(|| {
+            parts.windows(4).find_map(|four| match four {
+                ["build", package, hash, "fingerprint"] if is_hash(hash) => Some((*package).to_owned()),
+                _ => None,
+            })
+        })
+}
+
+/// A build script run's `rerun-if-changed` paths, from its fingerprint's JSON:
+/// `"local":[{"RerunIfChanged":{"output":…,"paths":["build.rs"]}}]`.
+fn rerun_if_changed(text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    let locals = value.get("local").and_then(serde_json::Value::as_array).into_iter().flatten();
+    locals
+        .filter_map(|local| local.get("RerunIfChanged")?.get("paths")?.as_array())
+        .flatten()
+        .filter_map(|path| path.as_str().map(ToOwned::to_owned))
+        .collect()
 }
 
 /// The paths that differ from the entry: those whose `-s` line is on one side only (a mode or
@@ -453,107 +657,26 @@ fn manifest_change(path: &str) -> bool {
         || path == "rust-toolchain.toml"
 }
 
-/// An entry's path under the target, or an error when it is absolute or climbs out of it. A `.`
-/// component (the script's `tar` wrote `./…`) names nothing.
-fn entry_rel(path: &Path) -> Result<Option<PathBuf>, String> {
-    let mut rel = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(name) => rel.push(name),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("{}: a path outside the target dir", path.display()));
-            }
-        }
-    }
-    Ok(if rel.as_os_str().is_empty() { None } else { Some(rel) })
-}
-
-/// The modification time `unpack_in` would lose the fraction of: the pax `mtime` extension's
-/// `secs.frac` when there is one, else the header's whole seconds.
-fn entry_time<R: io::Read>(entry: &mut Entry<'_, R>) -> Result<Option<SystemTime>, String> {
-    let mut when = Duration::from_secs(entry.header().mtime().map_err(|e| e.to_string())?);
-    if let Some(extensions) = entry.pax_extensions().map_err(|e| e.to_string())? {
-        for extension in extensions {
-            let extension = extension.map_err(|e| e.to_string())?;
-            if extension.key_bytes() == b"mtime"
-                && let Ok(text) = extension.value()
-                && let Some(parsed) = pax_time(text)
-            {
-                when = parsed;
-            }
-        }
-    }
-    Ok(UNIX_EPOCH.checked_add(when))
-}
-
-/// Reads `1767820000.123456789`. A time before 1970 is none.
-fn pax_time(text: &str) -> Option<Duration> {
-    let (seconds, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let nanos = format!("{fraction:0<9}").get(..9)?.parse().ok()?;
-    Some(Duration::new(seconds.parse().ok()?, nanos))
-}
-
 fn set_modified(path: &Path, when: SystemTime) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     file.set_times(FileTimes::new().set_modified(when)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Extracts `ws.tar` into the target, safely: every entry's path is checked before anything is
-/// written, `unpack_in` never writes through a symlink its canonical check rejects, and no entry
-/// is written through a symlink entry of the archive itself. Each entry's mtime is restored with
-/// its fraction (tar-rs restores only whole seconds); directories last, innermost first, as
-/// writing into one changes its time. A symlink entry's own times are left to `unpack_in`.
-fn extract(tar_path: &Path, target: &Path) -> Result<(), String> {
-    let disk = |what: &str, e: io::Error| format!("{what}: {e}");
-    {
-        let file = File::open(tar_path).map_err(|e| disk(&tar_path.display().to_string(), e))?;
-        let mut archive = Archive::new(file);
-        for entry in archive.entries().map_err(|e| disk(&tar_path.display().to_string(), e))? {
-            let entry = entry.map_err(|e| disk(&tar_path.display().to_string(), e))?;
-            let path = entry.path().map_err(|e| format!("{}: {e}", tar_path.display()))?;
-            entry_rel(&path).map_err(|e| format!("{}: {e}", tar_path.display()))?;
-        }
-    }
-    let file = File::open(tar_path).map_err(|e| disk(&tar_path.display().to_string(), e))?;
-    let mut archive = Archive::new(file);
-    let mut links = BTreeSet::new();
-    let mut dirs: Vec<(PathBuf, SystemTime)> = Vec::new();
-    for entry in archive.entries().map_err(|e| disk(&tar_path.display().to_string(), e))? {
-        let mut entry = entry.map_err(|e| disk(&tar_path.display().to_string(), e))?;
-        let path = entry.path().map_err(|e| e.to_string())?;
-        let Some(rel) = entry_rel(&path)? else { continue };
-        let mut ancestor = rel.parent().map(ToOwned::to_owned);
-        while let Some(parent) = ancestor {
-            if links.contains(&parent) {
-                return Err(format!("{}: through a symlink entry", rel.display()));
-            }
-            ancestor = parent.parent().map(ToOwned::to_owned);
-        }
-        let when = entry_time(&mut entry)?;
-        let is_link = entry.header().entry_type() == EntryType::Symlink;
-        let dest = target.join(&rel);
-        if !entry.unpack_in(target).map_err(|e| format!("{}: {e}", dest.display()))? {
-            return Err(format!("{}: a path outside the target dir", dest.display()));
-        }
-        if is_link {
-            links.insert(rel);
-            continue;
-        }
-        if let Some(when) = when {
-            if is_real_dir(&dest) {
-                dirs.push((dest, when));
-            } else if fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_file()) {
-                set_modified(&dest, when)?;
-            }
-        }
-    }
-    for (dest, when) in dirs.into_iter().rev() {
-        if is_real_dir(&dest) {
-            set_modified(&dest, when)?;
-        }
-    }
-    Ok(())
+/// Extracts `ws.tar` into the target dir by the main restore's rules, the target dir being the one
+/// place it may fill: staged beside it, no name or link that leads out of it or into git's
+/// directories (also through a symlink), moved in place only once the last entry is checked.
+fn extract(cwd: &Path, tar_path: &Path, target: &Path) -> Result<(), String> {
+    // `./` keeps a target dir named `~…` from being read as the home, which is then never used.
+    let line = if target.is_absolute() { target.to_owned() } else { Path::new(".").join(target) };
+    let line = line.to_str().ok_or_else(|| format!("{}: not UTF-8", target.display()))?;
+    let places = Places::parse(&[line], cwd, cwd)?;
+    let clear_of_git = || places.avoid(&gitdir::dirs(cwd), gitdir::real);
+    clear_of_git()?;
+    let file = File::open(tar_path).map_err(|e| format!("{}: {e}", tar_path.display()))?;
+    let unpacking = |e| format!("unpacking {}: {e}", tar_path.display());
+    let stage = Stage::untar(BufReader::new(file), &places, "workspace", target).map_err(unpacking)?;
+    clear_of_git()?;
+    stage.commit().map_err(unpacking)
 }
 
 /// `trim`: the members' artifacts go, and with them everything in the target that is not a profile
@@ -751,6 +874,39 @@ mod tests {
         // `.fingerprint`/`build` entries take no `lib` prefix and no extension.
         for name in [format!("libdemo_core-{h}"), format!("demo-{h}.d")] {
             assert!(!old_entry(&name, &names, false), "{name}");
+        }
+    }
+
+    #[test]
+    fn workspace_dep_info_is_rustcs_own_only() {
+        let own = Path::new("ci/build/app/0123456789abcdef/out/app.d");
+        let text = "/w/target/ci/build/app/0123456789abcdef/out/app.d: src/main.rs src/a\\ b.rs /w/target/gen.rs\n\
+                    /w/target/ci/build/app/0123456789abcdef/out/app: src/main.rs\n\nsrc/main.rs:\n\n# env-dep:OUT_DIR=/w\n";
+        assert_eq!(dep_info_sources(text, own), ["src/main.rs", "src/a b.rs", "/w/target/gen.rs", "src/main.rs"]);
+        // A C compiler's `.d` in `OUT_DIR` names an object file first: what it lists is not cargo's to watch.
+        assert_eq!(dep_info_sources("foo.o: foo.c data.txt\n", own), Vec::<String>::new());
+        assert_eq!(dep_info_sources("/w/target/other.d: data.txt\n", own), Vec::<String>::new());
+        assert_eq!(dep_info_sources("", own), Vec::<String>::new());
+    }
+
+    #[test]
+    fn workspace_build_script_inputs_by_package() {
+        let h = "0123456789abcdef";
+        for (path, package) in [
+            (format!("debug/build/my-app/{h}/fingerprint/run-build-script-build-script-build.json"), Some("my-app")),
+            (format!("x86_64-unknown-linux-gnu/ci/.fingerprint/my-app-{h}/run-build-script-build-script-build.json"), Some("my-app")),
+            (format!("debug/build/my-app/{h}/out/x.json"), None),
+            ("debug/.fingerprint/my-app-0123/x.json".to_owned(), None),
+        ] {
+            assert_eq!(fingerprint_package(Path::new(&path)).as_deref(), package, "{path}");
+        }
+        let json = r#"{"local":[{"RerunIfChanged":{"output":"o","paths":["build.rs","data"]}},{"RerunIfEnvChanged":{"var":"X"}}]}"#;
+        assert_eq!(rerun_if_changed(json), ["build.rs", "data"]);
+        assert_eq!(rerun_if_changed(r#"{"local":[{"CheckDepInfo":{"dep_info":"d"}}]}"#), Vec::<String>::new());
+        assert_eq!(rerun_if_changed("not json"), Vec::<String>::new());
+        let inputs = [PathBuf::from("/w/src/main.rs"), PathBuf::from("/w/data")];
+        for (path, known) in [("/w/src/main.rs", true), ("/w/data/x/y", true), ("/w/data.txt", false), ("/w/src", false)] {
+            assert_eq!(traced(Path::new(path), &inputs), known, "{path}");
         }
     }
 
