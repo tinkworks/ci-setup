@@ -2623,7 +2623,7 @@ mod workspace {
     /// 2026-01-02 03:04:05.678 UTC.
     const ARTIFACT_SECS: i64 = 1_767_323_045;
     const OLD: i64 = 946_684_800;
-    const CARGO_OK: &str = r#"[ "$1" = metadata ] || exit 1; root=$(pwd -P); echo '{"workspace_root":"'"$root"'","packages":[{"name":"demo-core","manifest_path":"'"$root"'/crates/core/Cargo.toml","targets":[{"name":"demo_core"}]},{"name":"demo","manifest_path":"'"$root"'/Cargo.toml","targets":[{"name":"demo"},{"name":"e2e"}]}]}'"#;
+    const CARGO_OK: &str = r#"[ "$1" = metadata ] || exit 1; root=$(pwd -P); echo '{"workspace_root":"'"$root"'","packages":[{"name":"demo-core","manifest_path":"'"$root"'/crates/core/Cargo.toml","targets":[{"name":"demo_core","kind":["lib"]}]},{"name":"demo","manifest_path":"'"$root"'/Cargo.toml","targets":[{"name":"demo","kind":["bin"]},{"name":"e2e","kind":["test"]},{"name":"build-script-build","kind":["custom-build"]}]}]}'"#;
 
     struct Ws {
         job: Job,
@@ -2640,6 +2640,8 @@ mod workspace {
                 ("src/b.rs", "b\n"),
                 ("src/c.rs", "c\n"),
                 ("data.txt", "old\n"),
+                ("crates/core/src/lib.rs", "core\n"),
+                ("crates/core/notes.md", "notes\n"),
                 ("Cargo.toml", "[package]\n"),
                 (".cargo/config.toml", "[build]\n"),
                 (".gitignore", "/target\n"),
@@ -2711,9 +2713,9 @@ mod workspace {
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
     }
 
-    #[test]
-    fn workspace_pack_unpack_round_trip_and_manifest_fallback() {
-        let ws = Ws::new("workspace-round-trip");
+    /// Members' units in both profiles, a dependency's and a near name's, what rustc and `demo`'s build
+    /// script record, and the core rlib at a sub-second time; packed into `entry`. Gives the rlib.
+    fn demo_entry(ws: &Ws, entry: &Path) -> PathBuf {
         for profile in ["ci", TRIPLE_PROFILE] {
             ws.unit(profile, "demo-core", H, "lib-demo_core");
             ws.unit(profile, "demo", H, "bin-demo");
@@ -2733,10 +2735,17 @@ mod workspace {
         let artifact = ws.repo.join(format!("target/ci/build/demo-core/{H}/out/libdemo_core-{H}.rlib"));
         set_time(&artifact, SystemTime::UNIX_EPOCH + Duration::new(ARTIFACT_SECS as u64, 678_000_000));
 
-        let entry = ws.job.dir.join("entry");
         let out = ws.workspace(&["pack", entry.to_str().expect("UTF-8")]);
         assert_eq!(out.status.code(), Some(0), "{}", said(&out));
         assert!(said(&out).contains("packed") && said(&out).contains("bytes"), "{}", said(&out));
+        artifact
+    }
+
+    #[test]
+    fn workspace_pack_unpack_round_trip_and_manifest_fallback() {
+        let ws = Ws::new("workspace-round-trip");
+        let entry = ws.job.dir.join("entry");
+        let artifact = demo_entry(&ws, &entry);
         let listed = Command::new("tar").arg("-tf").arg(entry.join("ws.tar")).output().expect("tar -tf");
         assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
         let names: Vec<String> = String::from_utf8(listed.stdout)
@@ -2779,28 +2788,6 @@ mod workspace {
             assert!(mtime(&ws.repo.join(path)) > OLD, "{path} was dated old though it changed");
         }
 
-        // A file no unit records changed, came or went, also one git doesn't track: a build script or a
-        // proc-macro may read it, and dating the rest would keep it from running again (#92).
-        for (what, change) in [
-            ("a new file", &(|repo: &Path| write_at(repo, "src/d.rs", "d\n")) as &dyn Fn(&Path)),
-            ("a changed file", &|repo: &Path| write_at(repo, "data.txt", "new\n")),
-            ("a deleted file", &|repo: &Path| fs::remove_file(repo.join("data.txt")).expect("remove")),
-            ("an untracked file", &|repo: &Path| write_at(repo, "notes.txt", "x\n")),
-        ] {
-            ws.git(&["checkout", "-q", "-f", "--detach", &two]);
-            ws.git(&["clean", "-q", "-f", "-d", "-x"]);
-            change(&ws.repo);
-            if what != "an untracked file" {
-                ws.commit(what);
-            }
-            ws.touch_tracked();
-            let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
-            assert_eq!(out.status.code(), Some(0), "{what}: {}", said(&out));
-            assert!(said(&out).contains("no unit records them as an input; the workspace builds in full"), "{what}: {}", said(&out));
-            assert!(!ws.repo.join("target").exists(), "{what}: extracted");
-            assert!(mtime(&ws.repo.join("src/a.rs")) > OLD, "{what}: dated files");
-        }
-
         // A manifest, the lockfile, .cargo/ or the toolchain changed: nothing extracted, nothing dated.
         for file in ["Cargo.toml", "crates/x/Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"] {
             ws.git(&["checkout", "-q", "-f", "--detach", &two]);
@@ -2824,6 +2811,60 @@ mod workspace {
         assert_eq!(out.status.code(), Some(1), "{}", said(&out));
         assert!(said(&out).contains("no workspace artifacts"), "{}", said(&out));
         assert!(!nowhere.join("ws.tar").exists());
+    }
+
+    /// Past cargo's contract (#92): a change no unit records, in a package that has a build script or is a
+    /// proc-macro, leaves that package's files at the checkout's time; any other change dates as cargo would.
+    #[test]
+    fn workspace_unpack_keeps_new_a_package_whose_build_script_may_read_a_change() {
+        let ws = Ws::new("workspace-unrecorded");
+        let entry = ws.job.dir.join("entry");
+        demo_entry(&ws, &entry);
+        let two = ws.git(&["rev-parse", "HEAD"]);
+        // A file no unit records changed, came or went in `demo`, which has a build script: it may read the
+        // file without declaring it, so all of demo's files keep the checkout's time and cargo builds it again;
+        // demo-core's are dated (#92).
+        let core = ws.repo.join("crates/core/src/lib.rs");
+        for (what, change) in [
+            ("a new file", &(|repo: &Path| write_at(repo, "src/d.rs", "d\n")) as &dyn Fn(&Path)),
+            ("a changed file", &|repo: &Path| write_at(repo, "data.txt", "new\n")),
+            ("a deleted file", &|repo: &Path| fs::remove_file(repo.join("data.txt")).expect("remove")),
+        ] {
+            ws.git(&["checkout", "-q", "-f", "--detach", &two]);
+            ws.git(&["clean", "-q", "-f", "-d", "-x"]);
+            change(&ws.repo);
+            ws.commit(what);
+            ws.touch_tracked();
+            let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
+            assert_eq!(out.status.code(), Some(0), "{what}: {}", said(&out));
+            assert!(said(&out).contains("in demo, which has a build script or is a proc-macro"), "{what}: {}", said(&out));
+            assert!(said(&out).contains("restored;"), "{what}: {}", said(&out));
+            assert!(ws.repo.join("target").exists(), "{what}: not extracted");
+            for path in ["src/a.rs", "Cargo.toml", "build.rs"].into_iter().filter(|path| ws.repo.join(path).exists()) {
+                assert!(mtime(&ws.repo.join(path)) > OLD, "{what}: {path} was dated");
+            }
+            assert_eq!(mtime(&core), OLD, "{what}: demo-core's files were not dated");
+        }
+
+        // A file no unit records changed in demo-core, which runs no code of its own, or a file git doesn't
+        // track appeared: cargo's contract holds, and everything else is dated.
+        for (what, change) in [
+            ("a package without a build script", &(|repo: &Path| write_at(repo, "crates/core/notes.md", "more\n")) as &dyn Fn(&Path)),
+            ("an untracked file", &|repo: &Path| write_at(repo, "notes.txt", "x\n")),
+            ("an untracked lockfile", &|repo: &Path| write_at(repo, "Cargo.lock", "# resolved\n")),
+        ] {
+            ws.git(&["checkout", "-q", "-f", "--detach", &two]);
+            ws.git(&["clean", "-q", "-f", "-d", "-x"]);
+            change(&ws.repo);
+            if what == "a package without a build script" {
+                ws.commit(what);
+            }
+            ws.touch_tracked();
+            let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
+            assert_eq!(out.status.code(), Some(0), "{what}: {}", said(&out));
+            assert!(said(&out).contains("restored;") && !said(&out).contains("keep the checkout's time"), "{what}: {}", said(&out));
+            assert_eq!(mtime(&ws.repo.join("src/a.rs")), OLD, "{what}: src/a.rs");
+        }
     }
 
     /// `ws.tar` comes from a cache entry as the dependencies' does: `unpack` refuses what the main restore
@@ -2875,11 +2916,12 @@ mod workspace {
         assert_eq!(fs::read_link(ws.repo.join("target/debug/link")).expect("the link"), Path::new("app"));
     }
 
-    /// The issue's own case, with the real cargo: a build script reads `data.txt` but declares only
-    /// `build.rs`. A fresh checkout after `data.txt` changed builds the new text; so must one that
-    /// unpacked main's entry. Declared, the change is cargo's to see, and the entry is used (#92).
+    /// The issue's own case, with the real cargo: `app`'s build script reads `data.txt` but declares only
+    /// `build.rs`, which plain incremental cargo would not run again either. Past cargo's contract, a fresh
+    /// checkout that unpacked main's entry builds `app` again when `data.txt` changed, and reuses it when only
+    /// the docs did; declared, the change is cargo's to see (#92).
     #[test]
-    fn workspace_unpack_never_hides_an_input_cargo_does_not_know() {
+    fn workspace_unpack_builds_again_a_package_whose_build_script_may_read_a_change() {
         let dir = scratch("workspace-real-cargo");
         let repo = dir.0.join("repo");
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -2902,13 +2944,21 @@ mod workspace {
         };
         let (bin, entry) = (env!("CARGO_BIN_EXE_ci-setup").as_ref(), dir.0.join("entry"));
         let entry = entry.to_str().expect("UTF-8");
-        for (declared, reused) in [("", "builds in full"), ("println!(\"cargo:rerun-if-changed=data.txt\");", "restored; 1 files differ")] {
+        let kept = "in app, which has a build script or is a proc-macro";
+        for (declared, change, said_unpack, rebuilt, prints) in [
+            ("", "app/data.txt", kept, true, "new"),
+            ("", "docs/notes.md", "restored; 1 files differ", false, "old"),
+            ("println!(\"cargo:rerun-if-changed=data.txt\");", "app/data.txt", "restored; 1 files differ", true, "new"),
+        ] {
+            let case = format!("{declared:?} {change}");
             drop(fs::remove_dir_all(&repo));
-            write_at(&repo, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+            write_at(&repo, "Cargo.toml", "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n");
+            write_at(&repo, "app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
             write_at(&repo, ".gitignore", "/target\n");
+            write_at(&repo, "docs/notes.md", "notes\n");
             write_at(
                 &repo,
-                "src/main.rs",
+                "app/src/main.rs",
                 "include!(concat!(env!(\"OUT_DIR\"), \"/data.rs\"));\nfn main() {\n    println!(\"{DATA}\");\n}\n",
             );
             let script = "let data = std::fs::read_to_string(\"data.txt\").unwrap();\n    \
@@ -2916,10 +2966,10 @@ mod workspace {
                           std::fs::write(out, format!(\"const DATA: &str = {:?};\", data.trim())).unwrap();";
             write_at(
                 &repo,
-                "build.rs",
+                "app/build.rs",
                 &format!("fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    {declared}\n    {script}\n}}\n"),
             );
-            write_at(&repo, "data.txt", "old\n");
+            write_at(&repo, "app/data.txt", "old\n");
             git(&["init", "--quiet", "--initial-branch=main"]);
             run(&cargo, &["generate-lockfile", "--offline", "--quiet"]);
             git(&["add", "-A"]);
@@ -2929,16 +2979,19 @@ mod workspace {
             run(bin, &["workspace-cache", "pack", entry]);
 
             // The next commit, in a fresh checkout: every file newer than the entry, and the dependencies' target only.
-            write_at(&repo, "data.txt", "new\n");
+            write_at(&repo, change, "new\n");
             git(&["commit", "--quiet", "--all", "--message=new"]);
             fs::remove_dir_all(repo.join("target")).expect("remove the target");
             let now = std::time::SystemTime::now();
             for path in git(&["ls-files"]).lines() {
                 set_time(&repo.join(path), now);
             }
-            assert!(run(bin, &["workspace-cache", "unpack", entry]).contains(reused), "{declared}");
-            run(&cargo, &["build", "--offline", "--quiet"]);
-            assert_eq!(run(&repo.join("target/debug/app").into_os_string(), &[]).trim(), "new", "{declared}");
+            let unpacked = run(bin, &["workspace-cache", "unpack", entry]);
+            assert!(unpacked.contains(said_unpack) && unpacked.contains("restored;"), "{case}: {unpacked}");
+            assert_eq!(unpacked.contains(kept), said_unpack == kept, "{case}: {unpacked}");
+            let built = run(&cargo, &["build", "--offline"]);
+            assert_eq!(built.contains("Compiling app"), rebuilt, "{case}: {built}");
+            assert_eq!(run(&repo.join("target/debug/app").into_os_string(), &[]).trim(), prints, "{case}");
         }
     }
 

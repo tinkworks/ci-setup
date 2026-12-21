@@ -10,9 +10,10 @@
 //! checkout's file list. `unpack` extracts them and dates each tracked file whose content is the
 //! one the entry was built from to 2000-01-01, leaving changed and new files at the checkout's
 //! time, so cargo rebuilds only what they feed; a changed manifest, lockfile, `.cargo/` or
-//! toolchain extracts and dates nothing. Nor does a changed, new or deleted file that no unit of
-//! the entry records as an input: a build script or a proc-macro can read a file cargo doesn't
-//! know of, and once the files around it are dated, nothing would make it run again. The entry
+//! toolchain extracts and dates nothing. That is incremental cargo's own contract: a build script
+//! must declare what it reads. One step past it (#92): a package that has a build script or is a
+//! proc-macro and holds a change no unit of the entry records as an input keeps all its files at
+//! the checkout's time, so cargo builds it and what uses it again. The entry
 //! is extracted by the main restore's rules (`unpack::Stage`): no name and no link leads out of the
 //! target dir or into git's. `trim` removes the members' artifacts and everything else cargo's
 //! dependencies are not, so the dependencies' entry is saved clean.
@@ -22,7 +23,7 @@
 //! artifacts to pack, `cargo metadata` or git failed, an I/O error), 2 is bad usage, found by clap
 //! or the `--tool` refusal in `main` before anything is touched.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, File, FileTimes};
 use std::io::{self, BufReader, Read as _};
@@ -384,9 +385,10 @@ fn append_entry(builder: &mut Builder<File>, target: &Path, rel: &Path) -> Resul
     .map_err(|e| format!("{}: {e}", abs.display()))
 }
 
-/// `unpack <dir>`: nothing without an entry, nothing when a manifest, the lockfile, `.cargo/` or
-/// the toolchain changed, and nothing when a file changed that no unit records as an input; else
-/// the artifacts, and old dates on the files that did not change.
+/// `unpack <dir>`: nothing without an entry, and nothing when a manifest, the lockfile, `.cargo/`
+/// or the toolchain changed; else the artifacts, and old dates on the files that did not change,
+/// but for the files of a package that has a build script or is a proc-macro and holds a change
+/// no unit records as an input.
 fn unpack(dir: &Path) -> u8 {
     let tar_path = dir.join("ws.tar");
     let files_path = dir.join("files");
@@ -403,43 +405,53 @@ fn unpack(dir: &Path) -> u8 {
         Err(e) => return fail(format!("the current directory: {e}")),
     };
     let target = target_dir();
-    // Git is understood before anything is extracted or dated.
-    let lists = [&["ls-files", "-s"][..], &["ls-files", "-m"], &["ls-files"], &["ls-files", "--others", "--exclude-standard"]];
-    let [now, edited, tracked, untracked] = match lists.map(git_lines) {
-        [Ok(now), Ok(edited), Ok(tracked), Ok(untracked)] => [now, edited, tracked, untracked],
-        [Err(e), ..] | [_, Err(e), ..] | [_, _, Err(e), _] | [.., Err(e)] => return fail(e),
+    // Git is understood before anything is extracted or dated. A file git doesn't track is in
+    // neither commit and is never dated: it keeps its own time, the side cargo rebuilds on, and an
+    // untracked `Cargo.lock` is cargo's to resolve (its units' hashes carry the versions).
+    let lists = [&["ls-files", "-s"][..], &["ls-files", "-m"], &["ls-files"]];
+    let [now, edited, tracked] = match lists.map(git_lines) {
+        [Ok(now), Ok(edited), Ok(tracked)] => [now, edited, tracked],
+        [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => return fail(e),
     };
-    let mut changed = changed_paths(&entry, &now, &edited);
-    // A file git doesn't track is not in the entry's list: it is new to the entry too. The target's own are not.
-    let inside = |path: &String| normal(&cwd.join(path)).starts_with(normal(&cwd.join(&target)));
-    changed.extend(untracked.into_iter().filter(|path| !path.is_empty() && !inside(path)));
-    changed.sort();
-    changed.dedup();
+    let changed = changed_paths(&entry, &now, &edited);
     if changed.iter().any(|path| manifest_change(path)) {
         say::log("workspace-cache: a manifest, the lockfile, .cargo/ or the toolchain changed; the workspace builds in full");
         return 0;
     }
+    // Beyond cargo's contract (#92): a build script or a proc-macro may read a file it doesn't
+    // declare. When such a package holds a change no unit records, none of its files is dated, so
+    // cargo builds it, runs its build script and builds what uses it again; the rest is reused.
+    let mut layout = None;
+    let mut kept = BTreeSet::new();
     if !changed.is_empty() {
-        let inputs = match metadata().and_then(|value| Layout::of(&value)).and_then(|layout| recorded_inputs(&tar_path, &layout)) {
-            Ok(inputs) => inputs,
+        let found = metadata().and_then(|value| Layout::of(&value)).and_then(|found| Ok((recorded_inputs(&tar_path, &found)?, found)));
+        let (inputs, found) = match found {
+            Ok(found) => found,
             Err(e) => return fail(e),
         };
-        let unknown: Vec<&String> = changed.iter().filter(|path| !traced(&normal(&cwd.join(path)), &inputs)).collect();
-        if let Some(first) = unknown.first() {
-            say::log(&format!(
-                "workspace-cache: {first} and {} more differ from the entry's commit, and no unit records them as an input; the workspace builds in full",
-                unknown.len() - 1
-            ));
-            return 0;
+        let unknown = changed.iter().map(|path| (path, normal(&cwd.join(path)))).filter(|(_, abs)| !traced(abs, &inputs));
+        for (path, abs) in unknown {
+            if let Some(package) = found.owner(&abs).filter(|package| package.runs_code)
+                && kept.insert(package.dir.clone())
+            {
+                say::log(&format!(
+                    "workspace-cache: {path} differs from the entry's commit and no unit records it, in {}, which has a build script or is a proc-macro: its files keep the checkout's time",
+                    package.name
+                ));
+            }
         }
+        layout = Some(found);
     }
     if let Err(e) = extract(&cwd, &tar_path, &target) {
         return fail(e);
     }
     let old = UNIX_EPOCH + Duration::from_secs(OLD);
     let changed: HashSet<&str> = changed.iter().map(String::as_str).collect();
+    let in_kept = |path: &str| {
+        layout.as_ref().and_then(|layout| layout.owner(&normal(&cwd.join(path)))).is_some_and(|package| kept.contains(&package.dir))
+    };
     for path in &tracked {
-        if changed.contains(path.as_str()) {
+        if changed.contains(path.as_str()) || (!kept.is_empty() && in_kept(path)) {
             continue;
         }
         let file = Path::new(path);
@@ -460,21 +472,48 @@ fn unpack(dir: &Path) -> u8 {
 /// relative paths start there, and a build script's `rerun-if-changed` paths start at its package.
 struct Layout {
     root: PathBuf,
-    packages: HashMap<String, PathBuf>,
+    packages: Vec<Package>,
+}
+
+/// A workspace member: its name, its directory, and whether it runs code of its own while it is
+/// built (a build script or a proc-macro).
+struct Package {
+    name: String,
+    dir: PathBuf,
+    runs_code: bool,
 }
 
 impl Layout {
     fn of(metadata: &serde_json::Value) -> Result<Self, String> {
         let root = metadata.get("workspace_root").and_then(serde_json::Value::as_str).ok_or("cargo metadata: no workspace_root")?;
-        let mut packages = HashMap::new();
+        let mut packages = Vec::new();
         for package in metadata.get("packages").and_then(serde_json::Value::as_array).ok_or("cargo metadata: no packages")? {
             let name = package.get("name").and_then(serde_json::Value::as_str);
             let manifest = package.get("manifest_path").and_then(serde_json::Value::as_str);
+            let mut kinds = package
+                .get("targets")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|target| target.get("kind")?.as_array())
+                .flatten()
+                .filter_map(serde_json::Value::as_str);
+            let runs_code = kinds.any(|kind| kind == "custom-build" || kind == "proc-macro");
             if let (Some(name), Some(dir)) = (name, manifest.and_then(|path| Path::new(path).parent())) {
-                packages.insert(name.to_owned(), normal(dir));
+                packages.push(Package { name: name.to_owned(), dir: normal(dir), runs_code });
             }
         }
         Ok(Self { root: normal(Path::new(root)), packages })
+    }
+
+    fn package(&self, name: &str) -> Option<&Package> {
+        self.packages.iter().find(|package| package.name == name)
+    }
+
+    /// The package a path belongs to: the innermost one whose directory holds it, as cargo
+    /// packages a nested member's files with that member only.
+    fn owner(&self, path: &Path) -> Option<&Package> {
+        self.packages.iter().filter(|package| path.starts_with(&package.dir)).max_by_key(|package| package.dir.components().count())
     }
 }
 
@@ -503,8 +542,8 @@ fn recorded_inputs(tar_path: &Path, layout: &Layout) -> Result<Vec<PathBuf>, Str
         }
         if dep_info {
             inputs.extend(dep_info_sources(&text, &path).into_iter().map(|source| normal(&layout.root.join(source))));
-        } else if let Some(dir) = package.and_then(|name| layout.packages.get(&name)) {
-            inputs.extend(rerun_if_changed(&text).into_iter().map(|source| normal(&dir.join(source))));
+        } else if let Some(member) = package.and_then(|name| layout.package(&name)) {
+            inputs.extend(rerun_if_changed(&text).into_iter().map(|source| normal(&member.dir.join(source))));
         }
     }
     Ok(inputs)
