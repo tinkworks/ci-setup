@@ -2932,6 +2932,7 @@ mod workspace {
                 .env_remove("CARGO_TARGET_DIR")
                 .env_remove("CARGO_BUILD_TARGET_DIR")
                 .env_remove("CARGO_BUILD_TARGET")
+                .env("CARGO_TERM_COLOR", "never")
                 .stdin(Stdio::null())
                 .output()
                 .expect("run");
