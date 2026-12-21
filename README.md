@@ -182,7 +182,13 @@ even when it changed one. It replaces rust-build's `scripts/ci/workspace-cache.s
   checkout's time, so cargo rebuilds only what they feed. A symlinked tracked file is not dated: its own times
   cannot be set, and leaving it new is the safe direction. With no entry, or when a manifest, the lockfile,
   `.cargo/` or `rust-toolchain.toml` differs from the entry's commit, it extracts and dates nothing and exits 0:
-  the workspace builds in full.
+  the workspace builds in full. So it does when a file that differs (changed, new, deleted, or not tracked by git)
+  is not an input some unit of the entry records: a source in rustc's dep-info, or a build script's
+  `rerun-if-changed` path or what is in that directory. A build script or a proc-macro can read a file cargo
+  doesn't know of, and with the files around it dated, nothing would run it again. A file one unit records and
+  another reads without saying so is still cargo's own limit, as in any incremental build. The entry is unpacked
+  as the dependencies' is: a name or a link that leads out of the target dir or into git's directories is
+  refused with exit 1, and nothing of it is in the target dir.
 - `workspace-cache trim` removes the members' artifacts and everything else that is not a profile's dependencies
   (uplifted binaries, `examples/`, `incremental/`, lock files, and what tests, docs or tools wrote), so the
   dependencies' entry is saved clean. No target dir is exit 0; a failed `cargo metadata` is 1 and removes nothing.

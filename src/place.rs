@@ -128,7 +128,7 @@ fn parse(line: &str, home: &Path, workspace: &Path) -> Result<Place, String> {
 }
 
 /// Applies `.` and `..` by text. Right here because nothing is ever written through a symlink.
-fn normal(path: &Path) -> PathBuf {
+pub(crate) fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {

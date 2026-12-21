@@ -36,13 +36,19 @@ impl Drop for Stage {
 impl Stage {
     /// Unpacks a tar.zst to its end. `name` keeps two stages of one run apart.
     pub(crate) fn unpack(archive: impl BufRead, places: &Places, name: &str) -> Result<Self, Failure> {
-        let mut stage = Self::default();
         let decoder = zstd::Decoder::with_buffer(archive).map_err(damaged)?;
-        let mut tar = Archive::new(BufReader::with_capacity(1 << 20, decoder));
+        Self::untar(BufReader::with_capacity(1 << 20, decoder), places, name, Path::new(""))
+    }
+
+    /// Unpacks a tar to its end, each entry's name read as `under` joined with it: `workspace-cache`'s
+    /// names are relative to the target dir. Every entry and link is judged by the same rules.
+    pub(crate) fn untar(archive: impl Read, places: &Places, name: &str, under: &Path) -> Result<Self, Failure> {
+        let mut stage = Self::default();
+        let mut tar = Archive::new(archive);
         let mut dirs = Vec::new();
         let mut buf = vec![0; 1 << 18];
         for entry in tar.entries().map_err(damaged)? {
-            stage.entry(entry.map_err(damaged)?, places, name, &mut dirs, &mut buf)?;
+            stage.entry(entry.map_err(damaged)?, places, name, under, &mut dirs, &mut buf)?;
         }
         // tar stops at its end marker. Whether zstd's checksum holds is known only at the end of all of it.
         io::copy(&mut tar.into_inner(), &mut io::sink()).map_err(damaged)?;
@@ -95,11 +101,12 @@ impl Stage {
         mut entry: Entry<'_, R>,
         places: &Places,
         name: &str,
+        under: &Path,
         dirs: &mut Vec<(PathBuf, u32, Option<FileTimes>)>,
         buf: &mut [u8],
     ) -> Result<(), Failure> {
         let path = PathBuf::from(OsStr::from_bytes(&entry.path_bytes()));
-        let spot = places.locate(&path).ok_or_else(|| outside(path.display()))?;
+        let spot = places.locate(&under.join(&path)).ok_or_else(|| outside(path.display()))?;
         let to = self.path(&spot, name)?;
         let mode = entry.header().mode().map_err(damaged)? & 0o777;
         let times = times(&mut entry)?;
@@ -134,7 +141,7 @@ impl Stage {
             }
             EntryType::Link => {
                 let target = link_name(&entry, &path)?;
-                let from = places.locate(&target).ok_or_else(|| outside(target.display()))?;
+                let from = places.locate(&under.join(&target)).ok_or_else(|| outside(target.display()))?;
                 let from = self.path(&from, name)?;
                 if !from.symlink_metadata().is_ok_and(|m| m.is_file()) {
                     let what = format!("{} links to {}, which is not in it", path.display(), target.display());

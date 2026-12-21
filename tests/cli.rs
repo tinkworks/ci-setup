@@ -29,6 +29,15 @@ enum Item<'a> {
 
 /// A tar.zst as GNU tar writes it for actions/cache: names as they are, `..` and all.
 fn archive(items: &[Item<'_>]) -> Vec<u8> {
+    let tar = tar_of(items);
+    let mut zstd = zstd::Encoder::new(Vec::new(), 3).expect("zstd");
+    zstd.include_checksum(true).expect("checksum");
+    std::io::Write::write_all(&mut zstd, &tar).expect("compress");
+    zstd.finish().expect("compress")
+}
+
+/// The same, a plain tar, as `workspace-cache pack` writes it.
+fn tar_of(items: &[Item<'_>]) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for item in items {
         let mut header = tar::Header::new_ustar();
@@ -50,11 +59,7 @@ fn archive(items: &[Item<'_>]) -> Vec<u8> {
         tar.append_pax_extensions([("mtime", b"1700000000.25".as_slice())]).expect("append");
         tar.append(&header, data).expect("append");
     }
-    let tar = tar.into_inner().expect("tar");
-    let mut zstd = zstd::Encoder::new(Vec::new(), 3).expect("zstd");
-    zstd.include_checksum(true).expect("checksum");
-    std::io::Write::write_all(&mut zstd, &tar).expect("compress");
-    zstd.finish().expect("compress")
+    tar.into_inner().expect("tar")
 }
 
 fn toolchain() -> Vec<u8> {
@@ -496,19 +501,27 @@ fn a_worktrees_git_directory_is_gits_too() {
     }
 }
 
+/// Archives that would write outside `target`, their names relative to the workspace. The main restore and
+/// `workspace-cache unpack` refuse each of them.
+const OUTSIDE: &[(&str, &[Item<'_>])] = &[
+    ("a hook", &[Item::File(".git/hooks/post-checkout", b"x")]),
+    ("the home", &[Item::File("../../../.ssh/authorized_keys", b"x")]),
+    ("an absolute path", &[Item::File("/etc/ci-setup", b"x")]),
+    ("up from inside", &[Item::File("target/../src/main.rs", b"x")]),
+    ("a symlink out", &[Item::Symlink("target/out", "../../../../.ssh")]),
+    ("a symlink up", &[Item::Symlink("target/out", "../..")]),
+    ("an absolute symlink", &[Item::Symlink("target/debug/build/app-0123456789abcdef/out", "/etc")]),
+    ("a symlink into git", &[Item::Symlink("target/out", "../.git/hooks")]),
+    ("the place as a symlink", &[Item::Symlink("target", "/etc")]),
+    ("a file through a symlink", &[Item::Symlink("target/out", "deps"), Item::File("target/out/x", b"x")]),
+    ("a directory over a symlink", &[Item::Symlink("target/out", "deps"), Item::Dir("target/out")]),
+    ("a hard link out", &[Item::Hardlink("target/key", "../../../.ssh/id")]),
+    ("an absolute hard link", &[Item::Hardlink("target/key", "/etc/hosts")]),
+];
+
 #[test]
 fn an_archive_stays_in_its_places() {
-    let cases: [(&str, &[Item<'_>]); 8] = [
-        ("a hook", &[Item::File(".git/hooks/post-checkout", b"x")]),
-        ("the home", &[Item::File("../../../.ssh/authorized_keys", b"x")]),
-        ("an absolute path", &[Item::File("/etc/ci-setup", b"x")]),
-        ("up from inside", &[Item::File("target/../src/main.rs", b"x")]),
-        ("a symlink out", &[Item::Symlink("target/out", "../../../../.ssh")]),
-        ("a file through a symlink", &[Item::Symlink("target/out", "deps"), Item::File("target/out/x", b"x")]),
-        ("a directory over a symlink", &[Item::Symlink("target/out", "deps"), Item::Dir("target/out")]),
-        ("a hard link out", &[Item::Hardlink("target/key", "../../../.ssh/id")]),
-    ];
-    for (name, items) in cases {
+    for &(name, items) in OUTSIDE {
         let job = Job::new("outside");
         fs::create_dir_all(job.home.join(".ssh")).expect("mkdir");
         fs::write(job.home.join(".ssh/id"), "secret").expect("write");
@@ -2610,7 +2623,7 @@ mod workspace {
     /// 2026-01-02 03:04:05.678 UTC.
     const ARTIFACT_SECS: i64 = 1_767_323_045;
     const OLD: i64 = 946_684_800;
-    const CARGO_OK: &str = "[ \"$1\" = metadata ] || exit 1; echo '{\"packages\":[{\"name\":\"demo-core\",\"targets\":[{\"name\":\"demo_core\"}]},{\"name\":\"demo\",\"targets\":[{\"name\":\"demo\"},{\"name\":\"e2e\"}]}]}'";
+    const CARGO_OK: &str = r#"[ "$1" = metadata ] || exit 1; root=$(pwd -P); echo '{"workspace_root":"'"$root"'","packages":[{"name":"demo-core","manifest_path":"'"$root"'/crates/core/Cargo.toml","targets":[{"name":"demo_core"}]},{"name":"demo","manifest_path":"'"$root"'/Cargo.toml","targets":[{"name":"demo"},{"name":"e2e"}]}]}'"#;
 
     struct Ws {
         job: Job,
@@ -2626,6 +2639,7 @@ mod workspace {
                 ("src/a.rs", "a\n"),
                 ("src/b.rs", "b\n"),
                 ("src/c.rs", "c\n"),
+                ("data.txt", "old\n"),
                 ("Cargo.toml", "[package]\n"),
                 (".cargo/config.toml", "[build]\n"),
                 (".gitignore", "/target\n"),
@@ -2711,6 +2725,11 @@ mod workspace {
             write_at(&ws.repo, &format!("{prefix}/demo/{G}/out/e2e-{G}"), "e2e");
             write_at(&ws.repo, &format!("{prefix}/rand/{H}/out/librand-{H}.rlib"), "rand");
         }
+        // What the units read, as rustc and a build script record it.
+        let dep_info = format!("target/ci/build/demo/{H}/out/demo-{H}.d");
+        write_at(&ws.repo, &dep_info, &format!("/elsewhere/{dep_info}: src/a.rs src/b.rs src/c.rs\n\nsrc/a.rs:\n"));
+        let run = format!("target/ci/build/demo/{G}/fingerprint/run-build-script-build-script-build.json");
+        write_at(&ws.repo, &run, r#"{"local":[{"RerunIfChanged":{"output":"x","paths":["build.rs","data"]}}]}"#);
         let artifact = ws.repo.join(format!("target/ci/build/demo-core/{H}/out/libdemo_core-{H}.rlib"));
         set_time(&artifact, SystemTime::UNIX_EPOCH + Duration::new(ARTIFACT_SECS as u64, 678_000_000));
 
@@ -2742,22 +2761,44 @@ mod workspace {
         assert_eq!(out.status.code(), Some(0), "{}", said(&out));
         assert!(said(&out).contains("no entry; the workspace builds in full"), "{}", said(&out));
 
-        // A later checkout: b.rs changed and committed, c.rs edited in the worktree, d.rs new.
+        // A later checkout: b.rs changed and committed, c.rs edited in the worktree, data/x new: all read by a unit.
         write_at(&ws.repo, "src/b.rs", "b2\n");
-        write_at(&ws.repo, "src/d.rs", "d\n");
+        write_at(&ws.repo, "data/x", "x\n");
         let two = ws.commit("two");
         write_at(&ws.repo, "src/c.rs", "c2\n");
         drop(fs::remove_dir_all(ws.repo.join("target")));
         ws.touch_tracked();
         let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
         assert_eq!(out.status.code(), Some(0), "{}", said(&out));
-        assert!(said(&out).contains("restored; 3 tracked files differ"), "{}", said(&out));
+        assert!(said(&out).contains("restored; 3 files differ"), "{}", said(&out));
         let meta = fs::metadata(&artifact).expect("the artifact");
         assert_eq!((meta.mtime(), meta.mtime_nsec()), (ARTIFACT_SECS, 678_000_000), "the sub-second mtime");
         assert_eq!(mtime(&ws.repo.join("src/a.rs")), OLD);
         assert_eq!(mtime(&ws.repo.join("Cargo.toml")), OLD);
-        for path in ["src/b.rs", "src/c.rs", "src/d.rs"] {
+        for path in ["src/b.rs", "src/c.rs", "data/x"] {
             assert!(mtime(&ws.repo.join(path)) > OLD, "{path} was dated old though it changed");
+        }
+
+        // A file no unit records changed, came or went, also one git doesn't track: a build script or a
+        // proc-macro may read it, and dating the rest would keep it from running again (#92).
+        for (what, change) in [
+            ("a new file", &(|repo: &Path| write_at(repo, "src/d.rs", "d\n")) as &dyn Fn(&Path)),
+            ("a changed file", &|repo: &Path| write_at(repo, "data.txt", "new\n")),
+            ("a deleted file", &|repo: &Path| fs::remove_file(repo.join("data.txt")).expect("remove")),
+            ("an untracked file", &|repo: &Path| write_at(repo, "notes.txt", "x\n")),
+        ] {
+            ws.git(&["checkout", "-q", "-f", "--detach", &two]);
+            ws.git(&["clean", "-q", "-f", "-d", "-x"]);
+            change(&ws.repo);
+            if what != "an untracked file" {
+                ws.commit(what);
+            }
+            ws.touch_tracked();
+            let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
+            assert_eq!(out.status.code(), Some(0), "{what}: {}", said(&out));
+            assert!(said(&out).contains("no unit records them as an input; the workspace builds in full"), "{what}: {}", said(&out));
+            assert!(!ws.repo.join("target").exists(), "{what}: extracted");
+            assert!(mtime(&ws.repo.join("src/a.rs")) > OLD, "{what}: dated files");
         }
 
         // A manifest, the lockfile, .cargo/ or the toolchain changed: nothing extracted, nothing dated.
@@ -2783,6 +2824,122 @@ mod workspace {
         assert_eq!(out.status.code(), Some(1), "{}", said(&out));
         assert!(said(&out).contains("no workspace artifacts"), "{}", said(&out));
         assert!(!nowhere.join("ws.tar").exists());
+    }
+
+    /// `ws.tar` comes from a cache entry as the dependencies' does: `unpack` refuses what the main restore
+    /// refuses, with nothing left in the target dir, and keeps a link that stays inside (#93).
+    #[test]
+    fn workspace_unpack_stays_in_the_target_dir() {
+        let ws = Ws::new("workspace-outside");
+        let ssh = ws.job.home.join(".ssh");
+        fs::create_dir_all(&ssh).and_then(|()| fs::write(ssh.join("id"), "secret")).expect("write");
+        let entry = ws.job.dir.join("entry");
+        fs::create_dir_all(&entry).and_then(|()| fs::write(entry.join("files"), ws.git(&["ls-files", "-s"]) + "\n")).expect("write");
+        let unpack = |tar: Vec<u8>| {
+            fs::write(entry.join("ws.tar"), tar).expect("write");
+            ws.workspace(&["unpack", entry.to_str().expect("UTF-8")])
+        };
+        // A name relative to the workspace is `../` and the name relative to the target dir.
+        let under = |name: &str| if name.starts_with('/') { name.to_owned() } else { format!("../{name}") };
+        for &(name, items) in OUTSIDE {
+            let names: Vec<(String, String)> = items
+                .iter()
+                .map(|item| match item {
+                    Item::File(path, _) | Item::Dir(path) => (under(path), String::new()),
+                    Item::Symlink(path, to) => (under(path), (*to).to_owned()),
+                    Item::Hardlink(path, to) => (under(path), under(to)),
+                })
+                .collect();
+            let moved: Vec<Item<'_>> = items
+                .iter()
+                .zip(&names)
+                .map(|(item, (path, to))| match item {
+                    Item::File(_, data) => Item::File(path, data),
+                    Item::Dir(_) => Item::Dir(path),
+                    Item::Symlink(..) => Item::Symlink(path, to),
+                    Item::Hardlink(..) => Item::Hardlink(path, to),
+                })
+                .collect();
+            let out = unpack(tar_of(&moved));
+            assert_eq!(out.status.code(), Some(1), "{name}: {}", said(&out));
+            assert!(said(&out).contains("outside the paths it may fill"), "{name}: {}", said(&out));
+            assert!(fs::symlink_metadata(ws.repo.join("target")).is_err(), "{name}: the target dir was written");
+            assert_eq!(fs::read_dir(&ssh).expect("list").count(), 1, "{name}");
+            assert!(!ws.repo.join(".git/hooks/post-checkout").exists(), "{name}");
+            let staged =
+                fs::read_dir(&ws.repo).expect("list").flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".ci-setup"));
+            assert_eq!(staged.count(), 0, "{name}: a staging directory is left");
+        }
+        let out = unpack(tar_of(&[Item::Dir("debug"), Item::File("debug/app", b"x"), Item::Symlink("debug/link", "app")]));
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        assert_eq!(fs::read_link(ws.repo.join("target/debug/link")).expect("the link"), Path::new("app"));
+    }
+
+    /// The issue's own case, with the real cargo: a build script reads `data.txt` but declares only
+    /// `build.rs`. A fresh checkout after `data.txt` changed builds the new text; so must one that
+    /// unpacked main's entry. Declared, the change is cargo's to see, and the entry is used (#92).
+    #[test]
+    fn workspace_unpack_never_hides_an_input_cargo_does_not_know() {
+        let dir = scratch("workspace-real-cargo");
+        let repo = dir.0.join("repo");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let run = |program: &std::ffi::OsStr, args: &[&str]| {
+            let out = Command::new(program)
+                .args(args)
+                .current_dir(&repo)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET")
+                .stdin(Stdio::null())
+                .output()
+                .expect("run");
+            assert!(out.status.success(), "{} {args:?}: {}", program.display(), said(&out));
+            said(&out)
+        };
+        let git = |args: &[&str]| {
+            let config = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
+            run("git".as_ref(), &[&config[..], args].concat())
+        };
+        let (bin, entry) = (env!("CARGO_BIN_EXE_ci-setup").as_ref(), dir.0.join("entry"));
+        let entry = entry.to_str().expect("UTF-8");
+        for (declared, reused) in [("", "builds in full"), ("println!(\"cargo:rerun-if-changed=data.txt\");", "restored; 1 files differ")] {
+            drop(fs::remove_dir_all(&repo));
+            write_at(&repo, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+            write_at(&repo, ".gitignore", "/target\n");
+            write_at(
+                &repo,
+                "src/main.rs",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/data.rs\"));\nfn main() {\n    println!(\"{DATA}\");\n}\n",
+            );
+            let script = "let data = std::fs::read_to_string(\"data.txt\").unwrap();\n    \
+                          let out = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"data.rs\");\n    \
+                          std::fs::write(out, format!(\"const DATA: &str = {:?};\", data.trim())).unwrap();";
+            write_at(
+                &repo,
+                "build.rs",
+                &format!("fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    {declared}\n    {script}\n}}\n"),
+            );
+            write_at(&repo, "data.txt", "old\n");
+            git(&["init", "--quiet", "--initial-branch=main"]);
+            run(&cargo, &["generate-lockfile", "--offline", "--quiet"]);
+            git(&["add", "-A"]);
+            git(&["commit", "--quiet", "--message=old"]);
+            run(&cargo, &["build", "--offline", "--quiet"]);
+            assert_eq!(run(&repo.join("target/debug/app").into_os_string(), &[]).trim(), "old");
+            run(bin, &["workspace-cache", "pack", entry]);
+
+            // The next commit, in a fresh checkout: every file newer than the entry, and the dependencies' target only.
+            write_at(&repo, "data.txt", "new\n");
+            git(&["commit", "--quiet", "--all", "--message=new"]);
+            fs::remove_dir_all(repo.join("target")).expect("remove the target");
+            let now = std::time::SystemTime::now();
+            for path in git(&["ls-files"]).lines() {
+                set_time(&repo.join(path), now);
+            }
+            assert!(run(bin, &["workspace-cache", "unpack", entry]).contains(reused), "{declared}");
+            run(&cargo, &["build", "--offline", "--quiet"]);
+            assert_eq!(run(&repo.join("target/debug/app").into_os_string(), &[]).trim(), "new", "{declared}");
+        }
     }
 
     /// Cargo up to 1.99 lays members out as `.fingerprint/<name>-<hash>`, `build/<name>-<hash>`
