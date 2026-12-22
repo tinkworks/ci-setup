@@ -1455,7 +1455,7 @@ mod prune {
                 "[package]\nname = \"lab\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\nold = []\n[dependencies]\ndep = { path = \"dep\" }\nmy-mac = { path = \"my-mac\" }\n[[bin]]\nname = \"my-tool\"\npath = \"src/main.rs\"\n[workspace]\nmembers = [\"lib-plug\"]\n",
             ),
             ("build.rs", "fn main() { println!(\"cargo::rerun-if-changed=build.rs\"); }\n"),
-            ("src/lib.rs", "pub fn f() -> u8 { dep::d() }\n"),
+            ("src/lib.rs", "use my_mac as _;\npub fn f() -> u8 { dep::d() }\n"),
             ("src/main.rs", "fn main() { lab::f(); }\n"),
             ("examples/ex.rs", "fn main() {}\n"),
             ("tests/t.rs", "#[test]\nfn t() {}\n"),

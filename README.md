@@ -136,9 +136,9 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   cargo 1.99 `deps/<name>-<hash>*`, `.fingerprint/<name>-<hash>` and `build/<name>-<hash>`; from 1.100
   `build/<package>/<hash>/` (a package's directory goes when none of its units is in use). A program, example
   or cdylib of your own has no hash in the name cargo reports. It is found through its hard link in `deps`, or in a unit's
-  `out` on 1.100. Where that says nothing sure, every build of that target stays, found by its fingerprint: when cargo
+  `out` on 1.100. Where that says nothing sure, the builds of that target are found by their fingerprints, and one goes only if a crate it was built from is in the directory and no message names it: when cargo
   copied the file (as 1.99.1 and 1.100.1 do on macOS), and when more than one message names the same path, as `cargo build` and
-  `cargo test --no-run` do for a program. So old builds of your own programs add up there, until the entry is made anew.
+  `cargo test --no-run` do for a program. So an old build of a program stays there when none of its crates changed, until the toolchain or the image changes.
   The same package's old tests and libraries still go. A `cargo doc` unit (its pages are `.html` files under a `doc`
   directory) keeps the package's `doc-*` fingerprints.
 - Take the messages after the job's last build: a build that isn't in them, and that writes the same `target/debug/<name>`

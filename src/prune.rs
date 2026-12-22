@@ -160,8 +160,8 @@ impl Used {
     /// Cargo hard links such a file to the one in `deps`, `examples` or a unit's `out`, whose hash it is. It copies it
     /// instead on macOS and where linking fails, and a file reported twice (two commands with other features, say) links
     /// only to the unit that was put there last. So a link counts only for a file that one message names. Any other unit
-    /// keeps every hash whose fingerprint may be its own, by the package's name and the kind and name of the target: old
-    /// builds of the same target stay too.
+    /// keeps every hash whose fingerprint may be its own, by the package's name and the kind and name of the
+    /// target, but for a build made from a crate that nothing uses any more.
     fn resolve(&self, profile: &Path, split: &[(PathBuf, PathBuf)]) -> HashSet<String> {
         let mut found = HashSet::new();
         if self.loose.is_empty() {
@@ -203,6 +203,7 @@ impl Used {
         for id in ids.iter().flatten() {
             *named.entry(*id).or_default() += 1;
         }
+        let mut maybe: HashSet<&str> = HashSet::new();
         for (unit, ids) in self.loose.iter().zip(&ids) {
             let linked: Vec<&String> = files.iter().filter(|(id, _)| ids.contains(id)).map(|(_, hash)| hash).collect();
             if !linked.is_empty() && ids.iter().all(|id| named.get(id) == Some(&1)) {
@@ -215,9 +216,55 @@ impl Used {
             let mine = units.iter().filter(|(package, _, fingerprint)| {
                 unit.package.as_ref().is_none_or(|name| name == package) && unit.mark.may_be(fingerprint)
             });
-            found.extend(mine.map(|(_, hash, _)| hash.clone()));
+            maybe.extend(mine.map(|(_, hash, _)| hash.as_str()));
         }
+        // An old build of the target was built from a crate that is here and that nothing uses any more. A crate that isn't
+        // here says nothing: with `--target` the build scripts and proc macros are in another profile's directory.
+        let prints: Vec<(&str, Prints)> = units.iter().map(|(_, hash, dir)| (hash.as_str(), Prints::read(dir))).collect();
+        loop {
+            let (mut live, mut old) = (HashSet::new(), HashSet::new());
+            for (hash, prints) in &prints {
+                let used = self.hashes.contains(*hash) || found.contains(*hash) || maybe.contains(hash);
+                if used { &mut live } else { &mut old }.extend(prints.own.iter().copied());
+            }
+            let before = maybe.len();
+            for (hash, prints) in &prints {
+                if prints.deps.iter().any(|dep| old.contains(dep) && !live.contains(dep)) {
+                    maybe.remove(hash);
+                }
+            }
+            if maybe.len() == before {
+                break;
+            }
+        }
+        found.extend(maybe.into_iter().map(str::to_owned));
         found
+    }
+}
+
+/// What a unit's fingerprint directory says of it: its own fingerprint, and those of the units it was built from. What
+/// can't be read is left out.
+#[derive(Default)]
+struct Prints {
+    own: Vec<u64>,
+    deps: Vec<u64>,
+}
+
+impl Prints {
+    fn read(dir: &Path) -> Self {
+        let mut prints = Self::default();
+        for path in fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            // `lib-foo` has the fingerprint in hex, its lowest byte first, and `lib-foo.json` what it is made of.
+            let own = fs::read_to_string(path.with_extension("")).ok();
+            prints.own.extend(own.and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok()).map(u64::swap_bytes));
+            let json = fs::read(&path).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok());
+            let deps = json.as_ref().and_then(|j| j.get("deps")).and_then(Value::as_array);
+            prints.deps.extend(deps.into_iter().flatten().filter_map(|dep| dep.get(3).and_then(Value::as_u64)));
+        }
+        prints
     }
 }
 
@@ -581,6 +628,27 @@ mod tests {
         assert_eq!(deleted_hashes(&profile, &both), [h(1), h(4)]);
         both.extend(command(&[message]));
         assert_eq!(deleted_hashes(&profile, &both), [h(4)]);
+    }
+
+    /// An old build of a program was built from a crate that nothing uses any more. One whose crates aren't here stays.
+    #[test]
+    fn a_build_from_an_old_crate_goes() {
+        let root = tempdir("old-crate");
+        let profile = root.join("debug");
+        let print = |package: &str, mark: &str, hash: &str, own: &str, dep: u64| {
+            old_unit(&profile, package, mark, package, hash);
+            let file = profile.join(format!(".fingerprint/{package}-{hash}/{mark}"));
+            fs::write(&file, own).expect("write");
+            fs::write(file.with_extension("json"), format!("{{\"deps\":[[1,\"dep\",false,{dep}]]}}")).expect("write");
+        };
+        // The lowest byte is first: `0100000000000000` is 1.
+        print("dep", "lib-dep", KEEP, "0100000000000000", 99);
+        print("dep", "lib-dep", &h(9), "0200000000000000", 99);
+        print("app", "bin-app", &h(1), "0300000000000000", 1);
+        print("app", "bin-app", &h(2), "0400000000000000", 2);
+        print("app", "bin-app", &h(3), "0500000000000000", 77);
+        let used = command(&[unit("app", "bin", "app", "/w/target/debug/app")]);
+        assert_eq!(deleted_hashes(&profile, &used), [h(2), h(9)]);
     }
 
     /// What can't be told apart stays: a fingerprint that is empty or unreadable, a kind of unit or a message this doesn't
