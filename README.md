@@ -101,9 +101,10 @@ the same `Cargo.lock`'s if there is one, otherwise the newest.
   and took 0.9 s, against 0.5 s for `Cargo.lock` alone (rust-lang/cargo, median of 3, `curl` on an Apple M3 Max,
   2026-12-13). The code and the toolchain don't wait for it.
 - The image counts from the first release after 0.3.11. On a runner that sets `ImageOS`, as GitHub's do, no entry saved
-  before is found: each job builds its dependencies once more, and `ci-setup prune --caches --delete` deletes the old
-  entries. An image's weekly updates (`ImageVersion`) don't count: they would cost that every week. A job that needs them
-  to puts `ImageVersion` in `deps-prefix`. A self-hosted runner without `ImageOS` keeps its entries.
+  before is found: each job builds its dependencies once more. The newest old entry of each job and toolchain stays until
+  GitHub evicts it, since `ci-setup prune --caches` counts it as another toolchain's. An image's weekly updates
+  (`ImageVersion`) don't count: they would cost that every week. A job that needs them to puts `ImageVersion` in
+  `deps-prefix`. A self-hosted runner without `ImageOS` keeps its entries.
 - A `Cargo.toml`, `.cargo` or `.cargo/config.toml` that is a symlink counts by where it leads, not by what is in the
   file there. `Cargo.lock` is followed.
 - GitHub lists no more than 100,000 files or 7 MB. For a larger repository a third request gets the top directory, and
