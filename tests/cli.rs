@@ -1249,8 +1249,9 @@ mod prune {
     fn names_it_does_not_know_stay() {
         let (_dir, profile) = target("unknown");
         let root = profile.parent().and_then(Path::parent).expect("root");
+        // `libbar`: on a disk that ignores case, `libfoo` with this hash is the file that `target` made.
         for path in [
-            "deps/libfoo-0123456789ABCDEF.rlib",
+            "deps/libbar-0123456789ABCDEF.rlib",
             "deps/libfoo-12345.rlib",
             "deps/other",
             "build/.lock",
@@ -1264,7 +1265,7 @@ mod prune {
         assert_eq!(prune(root, &profile, &[&file]).status.code(), Some(0));
         let names = left(&profile);
         for kept in [
-            "deps/libfoo-0123456789ABCDEF.rlib",
+            "deps/libbar-0123456789ABCDEF.rlib",
             "deps/libfoo-12345.rlib",
             "deps/other",
             "build/.lock",
@@ -1437,6 +1438,13 @@ mod prune {
         assert!(tried > 0, "none of 1.99.1 and 1.100.1 is installed under rustup: {installed}");
     }
 
+    /// The host's triple, for a `target/<triple>/` directory that needs no other target installed.
+    fn host_triple(version: &str) -> String {
+        let out = Command::new("rustup").args(["run", version, "rustc", "-vV"]).output().expect("run rustc");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().find_map(|line| line.strip_prefix("host: ")).expect("host").to_owned()
+    }
+
     fn real_cargo(version: &str) {
         let dir = scratch(&format!("prune-real-{version}"));
         let root = dir.0.clone();
@@ -1444,16 +1452,23 @@ mod prune {
         for (path, text) in [
             (
                 "Cargo.toml",
-                "[package]\nname = \"lab\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n",
+                "[package]\nname = \"lab\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\nold = []\n[dependencies]\ndep = { path = \"dep\" }\nmy-mac = { path = \"my-mac\" }\n[[bin]]\nname = \"my-tool\"\npath = \"src/main.rs\"\n[workspace]\nmembers = [\"lib-plug\"]\n",
             ),
-            ("build.rs", "fn main() {}\n"),
-            ("src/lib.rs", "pub fn f() -> u8 { dep::d() }\n"),
+            ("build.rs", "fn main() { println!(\"cargo::rerun-if-changed=build.rs\"); }\n"),
+            ("src/lib.rs", "use my_mac as _;\npub fn f() -> u8 { dep::d() }\n"),
             ("src/main.rs", "fn main() { lab::f(); }\n"),
             ("examples/ex.rs", "fn main() {}\n"),
             ("tests/t.rs", "#[test]\nfn t() {}\n"),
             ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n"),
             ("dep/build.rs", "fn main() {}\n"),
             ("dep/src/lib.rs", "pub fn d() -> u8 { 1 }\n"),
+            ("my-mac/Cargo.toml", "[package]\nname = \"my-mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+            ("my-mac/src/lib.rs", "extern crate proc_macro;\n"),
+            (
+                "lib-plug/Cargo.toml",
+                "[package]\nname = \"lib-plug\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"cdylib\"]\n",
+            ),
+            ("lib-plug/src/lib.rs", "pub fn p() {}\n"),
         ] {
             fs::create_dir_all(project.join(path).parent().expect("parent")).expect("mkdir");
             fs::write(project.join(path), text).expect("write");
@@ -1489,6 +1504,33 @@ mod prune {
         assert!(!log.contains("Compiling"), "{version}: the next build compiled: {log}");
         // What was pruned is what the next build did not need: the built test still runs.
         ok(&["test", "--features", "extra"]);
+
+        // Two commands that put different builds at the same paths: both stay. The feature `old` is no command's.
+        let triple = host_triple(version);
+        for (place, more) in [("release".to_owned(), vec!["--release"]), (format!("{triple}/debug"), vec!["--target", triple.as_str()])] {
+            let build = |features: &[&str], json: &[&str]| {
+                ok(&[&["build", "--workspace", "--all-targets"][..], &more[..], features, json].concat())
+            };
+            let commands: [&[&str]; 2] = [&[], &["--features", "extra"]];
+            build(&["--features", "old"], &[]);
+            let mut files = Vec::new();
+            for (n, features) in commands.into_iter().enumerate() {
+                build(features, &[]);
+                let file = root.join(format!("both-{n}.json"));
+                fs::write(&file, build(features, &["--message-format=json"]).stdout).expect("write");
+                files.push(file);
+            }
+            let profile = project.join("target").join(&place);
+            let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+            let out = prune(&root, &profile, &files);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && !said.contains("deleted 0 "), "{version} {place}: {said}");
+            for features in commands {
+                let again = build(features, &[]);
+                let log = String::from_utf8_lossy(&again.stderr);
+                assert!(!log.contains("Compiling"), "{version} {place} {features:?}: the next build compiled: {log}");
+            }
+        }
     }
 
     #[test]

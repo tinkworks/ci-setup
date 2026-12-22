@@ -134,11 +134,15 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   `--profile-dir` (default `target/debug`; repeatable, give those the job built), an entry with such a hash that no
   message names is deleted. Both layouts are understood, read from each directory and not from cargo's version: up to
   cargo 1.99 `deps/<name>-<hash>*`, `.fingerprint/<name>-<hash>` and `build/<name>-<hash>`; from 1.100
-  `build/<package>/<hash>/` (a package's directory goes when none of its units is in use). A binary of your own, which has no
-  hash in the name cargo reports, is found through its hard link in `deps`, or in a unit's `out` on 1.100. A unit that cargo reports by a path with
-  no hash and no such link (a cdylib) keeps the `.fingerprint` entries with its package's or target's name (on 1.100,
-  all the units of that package), and a `cargo doc` unit (its pages are `.html` files under a `doc` directory) its
-  `doc-*` fingerprints: more stays than needed, never less. Its old files in `deps` and `build` go like any other's.
+  `build/<package>/<hash>/` (a package's directory goes when none of its units is in use). A program, example
+  or cdylib of your own has no hash in the name cargo reports. It is found through its hard link in `deps`, or in a unit's
+  `out` on 1.100. Where that says nothing sure, the builds of that target are found by their fingerprints, and one goes only if a crate it was built from is in the directory and no message names it: when cargo
+  copied the file (as 1.99.1 and 1.100.1 do on macOS), and when more than one message names the same path, as `cargo build` and
+  `cargo test --no-run` do for a program. So an old build of a program stays there when none of its crates changed, until the toolchain or the image changes.
+  The same package's old tests and libraries still go. A `cargo doc` unit (its pages are `.html` files under a `doc`
+  directory) keeps the package's `doc-*` fingerprints.
+- Take the messages after the job's last build: a build that isn't in them, and that writes the same `target/debug/<name>`
+  later, is taken for the one that is.
 - Every `build-finished` message of every file must be `success: true`, and each file needs one: a failed or cut-short
   command doesn't name every unit.
   A symlinked profile directory is refused, and a symlinked `deps`, `build` or `.fingerprint` is skipped.
