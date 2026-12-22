@@ -25,10 +25,10 @@ mod workspace;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::panic::resume_unwind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::LazyLock;
 use std::thread::{self, ScopedJoinHandle};
@@ -42,7 +42,7 @@ use download::Download;
 use failure::{Failure, Kind};
 use github::{ActionCaches, Cache, Found, Repo};
 use place::Places;
-use plan::Lookup;
+use plan::{Built, Lookup};
 use tools::Tool;
 use unpack::Stage;
 
@@ -53,7 +53,7 @@ use unpack::Stage;
     about,
     after_help = "Run it through the action: GitHub gives the cache service's address and token only to actions.\n\n\
                   Exit codes: 0 ready (a cache that missed is named), 1 `prune --caches` over its budget (unless `--no-budget`) or a failed `host` check, 2 bad usage, 3 git failed, 4 no \
-                  rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
+                  rust-toolchain.toml or Cargo.lock at the commit, or a rust-toolchain that differs from it, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
@@ -65,7 +65,7 @@ struct Cli {
     /// The full commit id to check out [default: the run's]
     #[arg(long)]
     sha: Option<String>,
-    /// How many commits of history to fetch. 0 means all history and every tag.
+    /// How many commits of history to fetch. 0 means all history, every branch and every tag.
     #[arg(long, default_value = "1")]
     fetch_depth: u32,
     /// Leave a part out. Repeatable.
@@ -399,6 +399,8 @@ struct Runner {
     api: String,
     repo: String,
     token: Option<String>,
+    /// Which of GitHub's images it is, such as `ubuntu24`. Another runner may not say.
+    image: Option<String>,
     cache_url: String,
     cache_token: String,
 }
@@ -718,11 +720,21 @@ fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
         depth: cli.fetch_depth,
         token: runner.token.as_deref(),
         workspace: &runner.workspace,
+        keep: kept(cli, &runner),
         limits: Limits::from(start),
     };
     ready(&runner, &code, &wants, &tools, cli.cache_failure, start)?;
     say::log(&format!("ready ({:.2} s)", start.elapsed().as_secs_f64()));
     Ok(())
+}
+
+/// What stays in a workspace that is used again: the target directory, and what caches fill, also those left out of
+/// this run.
+fn kept(cli: &Cli, runner: &Runner) -> Vec<String> {
+    let target = var("CARGO_TARGET_DIR").ok();
+    let lines = ["target"].into_iter().chain(target.as_deref());
+    let lines: Vec<_> = lines.chain(plan::path_lines(&cli.toolchain_path)).chain(plan::path_lines(&cli.deps_path)).collect();
+    place::kept(&lines, &runner.home, &runner.workspace)
 }
 
 /// Runs every part at the same time and to its end. The error is that of the first part that failed.
@@ -740,15 +752,16 @@ fn ready(
     // Both keys need this one, and whoever comes first reads it.
     let toolchain_file = LazyLock::new(|| repo.file("rust-toolchain.toml"));
     let toolchain_file = || toolchain_file.clone();
+    let cleaned = code.clean();
 
     thread::scope(|s| {
-        let code_job = s.spawn(|| report("code", start, code.fetch().map(|()| ((), code.sha.to_owned()))));
+        let code_job = s.spawn(move || report("code", start, cleaned.and_then(|()| code.fetch()).map(|()| ((), code.sha.to_owned()))));
         let jobs: Vec<_> = wants
             .iter()
             .map(|want| {
                 let (repo, toolchain_file) = (&repo, &toolchain_file);
                 s.spawn(move || {
-                    let mut lookup = lookup(repo, want, toolchain_file);
+                    let mut lookup = lookup(runner, repo, want, toolchain_file);
                     let restored = match &mut lookup {
                         Ok(lookup) => restore(runner, want, lookup),
                         Err(f) => Err(f.clone()),
@@ -768,9 +781,13 @@ fn ready(
             .collect();
 
         let checked_out = join(code_job);
+        let two_files = if checked_out.is_ok() { one_toolchain_file(&runner.workspace).err() } else { None };
         let mut result = checked_out;
         for job in jobs {
-            let (want, lookup, restored, why) = join(job);
+            let (want, mut lookup, mut restored, why) = join(job);
+            if let Some(f) = &two_files {
+                (lookup, restored) = (None, report(want.part.name(), start, Err(f.clone())));
+            }
             let word = match restored {
                 Ok(Outcome::Hit) => "hit",
                 Ok(Outcome::Partial) => "partial",
@@ -799,6 +816,19 @@ fn ready(
     })
 }
 
+/// rustup takes `rust-toolchain` where both are, and the keys are made of the other: a hit could be another compiler's.
+/// Looked at in the code that was checked out, as asking the API would cost every run a request.
+fn one_toolchain_file(workspace: &Path) -> Result<(), Failure> {
+    let read = |name| fs::read(workspace.join(name));
+    match (read("rust-toolchain"), read("rust-toolchain.toml")) {
+        (Ok(used), Ok(keyed)) if used != keyed => {
+            let what = "rust-toolchain and rust-toolchain.toml differ: rustup uses rust-toolchain, and the cache keys are made of";
+            Err(Failure::new(Kind::KeyFile, format!("{what} rust-toolchain.toml. Delete one")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Says how a part went, and leaves only the kind of a failure.
 fn report<T>(part: &str, start: Instant, result: Result<(T, String), Failure>) -> Result<T, Kind> {
     let seconds = start.elapsed().as_secs_f64();
@@ -819,10 +849,21 @@ fn join<T>(job: ScopedJoinHandle<'_, T>) -> T {
 }
 
 /// Reads the files a key is made of, and makes the key.
-fn lookup(repo: &Repo<'_>, want: &Want<'_>, toolchain_file: &(impl Fn() -> Result<Vec<u8>, Failure> + Sync)) -> Result<Lookup, Failure> {
+fn lookup(
+    runner: &Runner,
+    repo: &Repo<'_>,
+    want: &Want<'_>,
+    toolchain_file: &(impl Fn() -> Result<Vec<u8>, Failure> + Sync),
+) -> Result<Lookup, Failure> {
     let lines = plan::path_lines(want.path);
     match want.part {
-        Part::Toolchain => Ok(plan::toolchain_lookup(&want.prefix, &lines, &toolchain_file()?)),
+        Part::Toolchain => {
+            let file = toolchain_file()?;
+            if let Some(why) = plan::unpinned(&file, var("RUSTUP_TOOLCHAIN").ok().as_deref()) {
+                say::warn(&why);
+            }
+            Ok(plan::toolchain_lookup(&want.prefix, &lines, &file))
+        }
         Part::Deps => {
             let (toolchain, inputs) = thread::scope(|s| {
                 let inputs = s.spawn(|| repo.inputs());
@@ -832,7 +873,8 @@ fn lookup(repo: &Repo<'_>, want: &Want<'_>, toolchain_file: &(impl Fn() -> Resul
             if inputs.only_top {
                 say::log("deps: GitHub can't list this many files: only the top Cargo.toml and .cargo count in the key");
             }
-            Ok(plan::deps_lookup(&want.prefix, &lines, &toolchain, &inputs.lockfile, &inputs.manifests))
+            let built = Built { toolchain_file: &toolchain, image: runner.image.as_deref() };
+            Ok(plan::deps_lookup(&want.prefix, &lines, built, &inputs.lockfile, &inputs.manifests))
         }
     }
 }
@@ -913,7 +955,7 @@ fn install(runner: &Runner) -> Result<((), String), Failure> {
 }
 
 /// Lets later steps run the tools by name.
-fn add_to_path(dir: &std::path::Path) -> Result<((), String), Failure> {
+fn add_to_path(dir: &Path) -> Result<((), String), Failure> {
     let note = format!("on the PATH of later steps: {}", dir.display());
     let Ok(file) = var("GITHUB_PATH") else { return Ok(((), note)) };
     let line = format!("{}\n", dir.display());
@@ -943,6 +985,7 @@ impl Runner {
             api: or("GITHUB_API_URL", "https://api.github.com"),
             repo: var("GITHUB_REPOSITORY")?,
             token: var("GITHUB_TOKEN").ok(),
+            image: var("ImageOS").ok(),
             cache_url: cache("ACTIONS_RESULTS_URL")?,
             cache_token: cache("ACTIONS_RUNTIME_TOKEN")?,
         })

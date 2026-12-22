@@ -11,7 +11,7 @@ pub(crate) enum Kind {
     Usage = 2,
     /// git could not fetch or check out the commit.
     Code = 3,
-    /// `rust-toolchain.toml` or `Cargo.lock` isn't at the commit, or the token can't read it.
+    /// `rust-toolchain.toml` or `Cargo.lock` isn't at the commit, the token can't read it, or rustup would use another file.
     KeyFile = 4,
     /// GitHub's API, the cache service or a download failed. Not a miss: a miss is an answer.
     Cache = 5,

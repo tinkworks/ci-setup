@@ -22,7 +22,8 @@ pub(crate) struct Entry {
 /// The group a key belongs to, as the script's awk makes it: one trailing `-again` off, then a
 /// last segment of lowercase hex longer than 7 chars (the awk matched the dash with it and
 /// asked for more than 8), then, for a `deps-` key, a last segment of exactly 40 lowercase hex.
-/// ci-setup's `deps-` keys end toolchain16-lockfile40-manifests; rust-cache keys end
+/// ci-setup's `deps-` keys end toolchain16-lockfile40-manifests, where the first covers the
+/// runner's image too; rust-cache keys end
 /// envhash-lockhash; fuzz keys end a run id.
 pub(crate) fn group_of(key: &str) -> String {
     let key = key.strip_suffix("-again").unwrap_or(key);

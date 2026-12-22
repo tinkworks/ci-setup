@@ -65,7 +65,7 @@ gh api repos/tinkworks/ci-setup/commits/v1.2.3 --jq .sha
 | Input | Default | |
 | --- | --- | --- |
 | `sha` | the run's commit | A full commit id. Not a branch: it could move halfway. |
-| `fetch-depth` | `1` | Commits of history, without tags. `0` is all history and every tag, as for `actions/checkout`. |
+| `fetch-depth` | `1` | Commits of history, without tags. `0` is all history, every branch (`origin/main`) and every tag, as for `actions/checkout`. |
 | `skip` | | `toolchain`, `deps` or both: leave them out. |
 | `tools` | | Sibling tools to get, names separated by spaces or newlines: [the sibling tools](#the-sibling-tools). |
 | `toolchain-prefix` | `toolchain-OS-ARCH-` | The key, up to the hash of `rust-toolchain.toml`, which is added. |
@@ -86,9 +86,10 @@ has the key and version the defaults ask for.
 ## What the dependencies' key covers
 
 `rust-toolchain.toml`, `Cargo.lock`, and every `Cargo.toml` and `.cargo/config.toml` in the repository: a changed
-profile or feature makes cargo build dependencies again, also when `Cargo.lock` stays the same. After any change but one
-to the toolchain, the nearest entry is restored and reported as `partial`: the same `Cargo.lock`'s if there is one,
-otherwise the newest.
+profile or feature makes cargo build dependencies again, also when `Cargo.lock` stays the same. The runner's image counts
+too, as `ImageOS` names it (`ubuntu24`): a build script that looked at the system's libraries doesn't run again when they
+change. After any change but one to the toolchain or the image, the nearest entry is restored and reported as `partial`:
+the same `Cargo.lock`'s if there is one, otherwise the newest.
 
 - A file counts with all that is in it, so a new description is a `partial` too. That costs main one more save. rust-cache
   reads the manifests instead, and leaves out the versions of your own crates.
@@ -99,6 +100,11 @@ otherwise the newest.
   list of files, in which git's ids stand for what is in them. For 4,800 files with 660 `Cargo.toml` that list was 1.5 MB
   and took 0.9 s, against 0.5 s for `Cargo.lock` alone (rust-lang/cargo, median of 3, `curl` on an Apple M3 Max,
   2026-12-13). The code and the toolchain don't wait for it.
+- The image counts from the first release after 0.3.11. On a runner that sets `ImageOS`, as GitHub's do, no entry saved
+  before is found: each job builds its dependencies once more. The newest old entry of each job and toolchain stays until
+  GitHub evicts it, since `ci-setup prune --caches` counts it as another toolchain's. An image's weekly updates
+  (`ImageVersion`) don't count: they would cost that every week. A job that needs them to puts `ImageVersion` in
+  `deps-prefix`. A self-hosted runner without `ImageOS` keeps its entries.
 - A `Cargo.toml`, `.cargo` or `.cargo/config.toml` that is a symlink counts by where it leads, not by what is in the
   file there. `Cargo.lock` is followed.
 - GitHub lists no more than 100,000 files or 7 MB. For a larger repository a third request gets the top directory, and
@@ -325,6 +331,21 @@ Empty means no tools, and nothing is downloaded. A repository has one pin for ci
 ci-setup pin moves the binary and every tool together. A new version of a tool reaches a repository with the next
 ci-setup release, and a repository can't name another version of one tool.
 
+## A workspace that is used again
+
+On a runner that keeps its workspace, or for a second time in a job, the workspace has a `.git` already. Then, before
+anything is restored, `git clean -ffdx` deletes what git doesn't track, ignored files too: cargo would build and run a
+`tests/*.rs` that an earlier job left. `actions/checkout` does the same, but for what stays here:
+
+- `target`, `$CARGO_TARGET_DIR`, and the paths in `toolchain-path` and `deps-path`. Any other target directory in the
+  workspace, such as `fuzz/target`, goes unless `deps-path` names it.
+- Local branches, and with a `fetch-depth` other than `0` also the tags and `origin/` branches of earlier runs. With `0`
+  those that the repository no longer has go too, and a shallow history is completed.
+
+Changed files get the commit's content back, and a lock that a cancelled git left is removed. A file that can't be
+deleted is exit code 3. In a workspace without a `.git`, such as one with an artifact that an earlier step downloaded,
+nothing is deleted.
+
 ## What happens when
 
 - **No cache for the toolchain:** a miss, named in the log. `rustup toolchain install` runs as soon as the code is there.
@@ -359,7 +380,7 @@ arguments, so a later step that pushes needs its own.
 | 1 | The action could not get the pinned binary |
 | 2 | Bad usage, or a variable GitHub sets is missing |
 | 3 | git could not fetch or check out the commit |
-| 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, or the token can't read it |
+| 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, the token can't read it, or a `rust-toolchain` differs from `rust-toolchain.toml` |
 | 5 | GitHub's API, the cache service or a download failed, after three tries |
 | 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be |
 | 7 | An archive names a path outside its own |
@@ -381,7 +402,10 @@ After several failures it is the code's, then the toolchain's, then the dependen
   GitHub Enterprise Server.
 - Code: one commit, detached. No submodules, no sparse checkout. LFS files stay pointers.
 - `rust-toolchain.toml` and `Cargo.lock` are read at the top of the repository.
-- Pin a version, such as `1.99.1`: an entry for `stable` would never be refreshed.
+- Pin a version, such as `1.99.1`: an entry for `stable` or `1.99` would never be refreshed. A channel that moves is a
+  warning on the run's page.
+- The keys are made of `rust-toolchain.toml`. A `rust-toolchain` beside it that says something else is exit code 4, as rustup
+  would use that one, and a `RUSTUP_TOOLCHAIN` for another toolchain is a warning. `rustup override set` is not looked at.
 - It doesn't find `Swatinem/rust-cache`'s entries, and `target` is trimmed only by `ci-setup prune`, which you add as a step.
 - A path can end in `*`, which stands for the rest of one name. There are no other wildcards.
 - When both caches miss it saves little: rustup and cargo do the work.

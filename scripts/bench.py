@@ -2,11 +2,14 @@
 """Times ci-setup against the same work one after another, from a server on this machine.
 
     scripts/bench.py --deps ~/some-project/target [--rounds 5] [--connection-mb 25 --delay-ms 20]
+        [--binary target/release/ci-setup ...] [--fetch-depth 1]
 
 The toolchain is the pinned one's `bin` and `lib`, for this host only; --deps is any directory cargo has filled. Both are
 packed as actions/cache does, and the repository is this one. --connection-mb caps every connection,
 in megabytes a second, and --delay-ms waits before each answer: a stand-in for a network, not a
-measurement of one. Needs git, curl, zstd and a release build. Writes only under target/bench-PID, and removes it.
+measurement of one. --binary, repeatable, times other builds in the same rounds: the one before a change and
+the one after. "Used again" is a second run in the workspace that the first left. Needs git, curl, zstd and a release
+build. Writes only under target/bench-PID, and removes it.
 """
 import argparse
 import hashlib
@@ -18,6 +21,7 @@ import statistics
 import subprocess
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -112,6 +116,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--connection-mb", type=float, default=0)
     ap.add_argument("--delay-ms", type=float, default=0)
+    ap.add_argument("--binary", type=Path, action="append")
+    ap.add_argument("--fetch-depth", type=int, default=1)
     a = ap.parse_args()
 
     empty(HOME)
@@ -141,13 +147,14 @@ def main():
     env |= {"GITHUB_API_URL": url, "GITHUB_REPOSITORY": "owner/app", "GITHUB_SHA": sha, "GITHUB_JOB": "bench"}
     env |= {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "ACTIONS_RESULTS_URL": url, "ACTIONS_RUNTIME_TOKEN": "none"}
     env.pop("GITHUB_TOKEN", None)
-    binary = str(ROOT / "target/release/ci-setup")
+    binaries = [path.resolve() for path in a.binary or [ROOT / "target/release/ci-setup"]]
+    depth = f"--fetch-depth={a.fetch_depth}"
 
     said = ""
 
-    def setup(*skip):
+    def setup(*skip, binary=binaries[0]):
         nonlocal said
-        said = subprocess.run([binary, *skip], env=env, check=True, text=True, stderr=subprocess.PIPE).stderr
+        said = subprocess.run([binary, depth, *skip], env=env, check=True, text=True, stderr=subprocess.PIPE).stderr
 
     def sequence():
         setup("--skip=toolchain", "--skip=deps")
@@ -172,12 +179,16 @@ def main():
     ways = {
         "curl, then tar, one after another": plain,
         "ci-setup, one part after another": sequence,
-        "ci-setup": setup,
     }
+    for binary in binaries:
+        name = "ci-setup" if len(binaries) == 1 else f"ci-setup, {binary}"
+        ways[name] = partial(setup, binary=binary)
+        ways[f"{name}, used again"] = partial(setup, binary=binary)
     times = {name: [] for name in ways}
     for _ in range(a.rounds):
         for name, way in ways.items():
-            empty(HOME)
+            if not name.endswith(", used again"):
+                empty(HOME)
             begun = time.perf_counter()
             way()
             times[name].append(time.perf_counter() - begun)
