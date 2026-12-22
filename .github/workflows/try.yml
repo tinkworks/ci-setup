@@ -151,6 +151,8 @@ jobs:
           path: refused
           key: ${{ steps.refused.outputs.deps-key }}
       - run: rm -r refused
+      # The run before deleted it: a workspace that is used again is cleaned.
+      - *get
       - id: replaced
         uses: ./try
         with: *one

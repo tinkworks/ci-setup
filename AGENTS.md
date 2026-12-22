@@ -13,7 +13,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   real name before the last byte is checked.
 - `src/github.rs`: a file and the list of files at a commit, and a cache entry's signed URL. That URL is a credential:
   never print it.
-- `src/code.rs`: git. The token is only in git's environment.
+- `src/code.rs`: git. The token is only in git's environment. It cleans a workspace that is used again before any cache is
+  restored: later it would delete what they bring.
 - `src/gitdir.rs`: where `.git` really is, through symlinks and for a worktree. No archive may write there.
 - `src/prune.rs`: `ci-setup prune`: what cargo's JSON messages use, and the entries of a profile's `deps`, `build` and
   `.fingerprint` that it doesn't. Only a name of the shape `name-<16 hex>` (cargo up to 1.99), or a unit directory `build/<package>/<16 hex>` (1.100), is ever deleted: an unknown name is kept.

@@ -72,6 +72,20 @@ impl Places {
     }
 }
 
+/// What `git clean` has to leave alone, as `.gitignore` patterns: what these lines name in the workspace. A line that is
+/// no place is left out: `Places::parse` is what refuses it.
+pub(crate) fn kept(lines: &[&str], home: &Path, workspace: &Path) -> Vec<String> {
+    let workspace = normal(workspace);
+    let pattern = |line: &&str| {
+        let Place { parent, name, any_ending } = parse(line, home, &workspace).ok()?;
+        let path = parent.join(name);
+        // The other characters that mean something in a pattern are refused in a line, or mean nothing after a `/`.
+        let path = path.strip_prefix(&workspace).ok()?.to_str()?.replace('\\', "\\\\");
+        Some(format!("/{path}{}", if any_ending { "*" } else { "" }))
+    };
+    lines.iter().filter_map(pattern).collect()
+}
+
 impl Place {
     /// The place's own name and what is below it, for a path in this place.
     fn inner<'p>(&self, path: &'p Path) -> Option<&'p Path> {
@@ -235,5 +249,12 @@ mod tests {
         for ok in ["target", "./target", "~/.cargo/registry/index", "/opt/tool", "../sibling", "~/.rustup/toolchains/1.*"] {
             assert!(parse(ok), "{ok}");
         }
+    }
+
+    #[test]
+    fn git_keeps_what_is_in_the_workspace() {
+        let lines = ["target", "./a/../out/dep*", "~/.cargo/git/db", "~/work/app/x y", "back\\slash", "**/target", ".git/hooks", ""];
+        let kept = kept(&lines, Path::new("/home/u"), Path::new("/home/u/work/app"));
+        assert_eq!(kept, ["/target", "/out/dep*", "/x y", "/back\\\\slash"]);
     }
 }

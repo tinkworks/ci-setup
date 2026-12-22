@@ -23,6 +23,8 @@ pub(crate) struct Code<'a> {
     pub(crate) depth: u32,
     pub(crate) token: Option<&'a str>,
     pub(crate) workspace: &'a Path,
+    /// What `clean` leaves alone, as `.gitignore` patterns.
+    pub(crate) keep: Vec<String>,
     pub(crate) limits: Limits,
 }
 
@@ -43,6 +45,27 @@ impl Limits {
 }
 
 impl Code<'_> {
+    /// Deletes what an earlier run left in the workspace, but for `keep`: cargo would build and run a leftover
+    /// `tests/*.rs`. Has to end before a cache is restored, whose files git doesn't track either. Without a `.git`
+    /// nothing says what is a leftover, and nothing is deleted.
+    pub(crate) fn clean(&self) -> Result<(), Failure> {
+        if !self.workspace.join(".git").exists() {
+            return Ok(());
+        }
+        // From a job that was cancelled. A worktree shares its locks with others.
+        if let [git] = &gitdir::dirs(self.workspace)[..] {
+            for lock in ["index.lock", "shallow.lock"] {
+                let _ = fs::remove_file(git.join(lock));
+            }
+        }
+        // In a `.git` that was never finished, git would look for a repository further up.
+        self.git(&["init", "--quiet"])?;
+        // What was only added to the index is not deleted here, but by `checkout --force`.
+        let mut clean = vec!["clean", "-ffdx", "--quiet"];
+        clean.extend(self.keep.iter().flat_map(|pattern| ["-e", pattern]));
+        self.git(&clean)
+    }
+
     pub(crate) fn fetch(&self) -> Result<(), Failure> {
         fs::create_dir_all(self.workspace).map_err(|e| Failure::new(Kind::Disk, format!("{}: {e}", self.workspace.display())))?;
         let url = format!("{}/{}", self.server, self.repo);
@@ -51,15 +74,20 @@ impl Code<'_> {
         self.git(&["config", "remote.origin.url", &url])?;
         self.git(&["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])?;
         // git says nothing while it unpacks fewer objects than this limit, however large they are.
-        let mut fetch = vec!["-c", "fetch.unpackLimit=1", "fetch", "--progress", "--no-recurse-submodules", "--no-auto-maintenance"];
-        // As actions/checkout: a depth of 0 is all history and every tag, 1 or more is shallow with no tags.
-        if self.depth == 0 {
-            fetch.extend(["origin", self.sha, "+refs/tags/*:refs/tags/*"]);
-        } else {
-            fetch.extend(["--no-tags", &depth, "origin", self.sha]);
-        }
-        let lock = gitdir::dirs(self.workspace).pop().unwrap_or_default().join("shallow.lock");
+        let options = ["-c", "fetch.unpackLimit=1", "fetch", "--progress", "--no-recurse-submodules", "--no-auto-maintenance", "--no-tags"];
+        let git = gitdir::dirs(self.workspace).pop().unwrap_or_default();
+        let (lock, shallow) = (git.join("shallow.lock"), git.join("shallow"));
         let fetched = with_retries(|| {
+            let mut fetch = options.to_vec();
+            // As actions/checkout: a depth of 0 is all history, every branch and every tag, 1 or more is shallow with none.
+            if self.depth == 0 {
+                // git refuses this one for a history that is whole.
+                fetch.extend(shallow.exists().then_some("--unshallow"));
+                // A refspec here replaces the configured one. The commit may be on no branch any more.
+                fetch.extend(["--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*", self.sha]);
+            } else {
+                fetch.extend([&depth, "origin", self.sha]);
+            }
             let not_ours = lock.exists();
             self.try_git(&fetch).map_err(|why| {
                 // Left by a git that was killed, and in the way of the next.
@@ -201,7 +229,8 @@ mod tests {
         git(&workspace, &["config", "remote.origin.uploadpack", &format!("sh '{}'", script.display())]);
 
         let server = format!("file://{}", dir.join("server").display());
-        let code = Code { server: &server, repo: "owner/app", sha: &sha, depth: 1, token: None, workspace: &workspace, limits };
+        let code =
+            Code { server: &server, repo: "owner/app", sha: &sha, depth: 1, token: None, workspace: &workspace, keep: Vec::new(), limits };
         let result = code.fetch();
         if result.is_ok() {
             assert!(fs::read(workspace.join("noise")).expect("the code") == noise, "the code differs");

@@ -617,21 +617,201 @@ fn in_workspace(job: &Job, args: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
 }
 
+/// Runs git in the repository the job is of.
+fn in_repository(job: &Job, args: &[&str]) {
+    let repo = job.dir.join("server/owner/app");
+    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+const ONLY_CODE: [&str; 4] = ["--skip", "toolchain", "--skip", "deps"];
+
 #[test]
-fn a_fetch_depth_of_zero_gets_all_history_and_every_tag() {
-    let skip = ["--skip", "toolchain", "--skip", "deps"];
+fn a_fetch_depth_of_zero_gets_all_history_every_branch_and_every_tag() {
     let (job, head) = tagged("depth0");
-    job.run(&[&skip[..], &["--fetch-depth", "0", "--sha", &head]].concat()).expect(0, &["ready"]);
+    in_repository(&job, &["branch", "old/one", "v1"]);
+    let args = [&ONLY_CODE[..], &["--fetch-depth", "0", "--sha", &head]].concat();
+    job.run(&args).expect(0, &["ready"]);
     assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "3");
     assert_eq!(in_workspace(&job, &["rev-parse", "--is-shallow-repository"]), "false");
     assert_eq!(in_workspace(&job, &["tag", "--list"]), "v1\nv2");
     assert_eq!(in_workspace(&job, &["rev-parse", "HEAD"]), head);
+    assert_eq!(in_workspace(&job, &["merge-base", "origin/main", "HEAD"]), head);
+    let branches = ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"];
+    assert_eq!(in_workspace(&job, &branches), "refs/remotes/origin/main\nrefs/remotes/origin/old/one");
+
+    // In the same workspace: what is gone there goes here too, also where a branch now needs its directory's name.
+    in_repository(&job, &["branch", "--move", "old/one", "old"]);
+    in_repository(&job, &["tag", "--delete", "v1"]);
+    job.run(&args).expect(0, &["ready"]);
+    assert_eq!(in_workspace(&job, &branches), "refs/remotes/origin/main\nrefs/remotes/origin/old");
+    assert_eq!(in_workspace(&job, &["tag", "--list"]), "v2");
 
     // The action's own input, a string.
     let (job, head) = tagged("depth0-action");
     job.action(None, &[("skip", "toolchain deps"), ("fetch-depth", "0"), ("sha", &head)]).expect(0, &["ready"]);
     assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "3");
+    assert_eq!(in_workspace(&job, &["rev-parse", "origin/main"]), head);
     assert_eq!(in_workspace(&job, &["tag", "--list"]), "v1\nv2");
+}
+
+#[test]
+fn a_fetch_depth_of_zero_gets_a_commit_that_no_branch_has_any_more() {
+    let (job, head) = tagged("depth0-forced");
+    in_repository(&job, &["reset", "--quiet", "--hard", "v1"]);
+    job.run(&[&ONLY_CODE[..], &["--fetch-depth", "0", "--sha", &head]].concat()).expect(0, &["ready"]);
+    assert_eq!(in_workspace(&job, &["rev-parse", "HEAD"]), head);
+    assert_eq!(in_workspace(&job, &["rev-list", "--count", "origin/main..HEAD"]), "2");
+}
+
+#[test]
+fn a_shallow_workspace_gets_all_history_when_asked() {
+    let (job, head) = tagged("unshallow");
+    job.run(&[&ONLY_CODE[..], &["--sha", &head]].concat()).expect(0, &["ready"]);
+    assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "1");
+    // The second time it is no longer shallow, and git refuses `--unshallow` there.
+    for _ in 0..2 {
+        job.run(&[&ONLY_CODE[..], &["--fetch-depth", "0", "--sha", &head]].concat()).expect(0, &["ready"]);
+        assert_eq!(in_workspace(&job, &["rev-parse", "--is-shallow-repository"]), "false");
+        assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "3");
+        assert!(in_workspace(&job, &["describe", "--tags"]).starts_with("v2-1-g"));
+    }
+}
+
+/// Writes these files in the workspace, and their directories.
+fn leave(job: &Job, files: &[&str]) {
+    for file in files {
+        let file = job.workspace.join(file);
+        fs::create_dir_all(file.parent().expect("a directory")).and_then(|()| fs::write(file, "left")).expect("write");
+    }
+}
+
+#[test]
+fn a_workspace_that_is_used_again_keeps_only_target_and_the_caches_paths() {
+    let job = Job::new("again");
+    let sha = job.commit(".gitignore", "target\n*.gen.rs\n");
+    let run = |more: &[&str]| job.run(&[&["--skip", "toolchain", "--sha", &sha], more].concat());
+    run(&[]).expect(0, &["ready"]);
+
+    let gone = ["tests/leftover.rs", "src/bin/x.gen.rs", "tests/staged.rs", "target2/x", "crates/a/target/x", "we/x"];
+    let kept = ["target/debug/x", "out/deps/x", "we ird/x"];
+    leave(&job, &gone);
+    leave(&job, &kept);
+    fs::write(job.workspace.join("Cargo.toml"), "edited").expect("write");
+    in_workspace(&job, &["add", "tests/staged.rs"]);
+    // A repository of its own, which one `-f` leaves alone.
+    in_workspace(&job, &["init", "--quiet", "nested"]);
+    // A job that was cancelled leaves these.
+    leave(&job, &[".git/index.lock", ".git/shallow.lock"]);
+
+    // The archive arrives while git works, and what it brings stays.
+    job.cache(&deps_key(&job), archive(&[Item::File("we ird/new", b"new"), Item::File("out/deps/new", b"new")]), Network::Good);
+    run(&["--deps-path", "we ird\nout/dep*"]).expect(0, &["deps: hit", "ready"]);
+    for file in gone.into_iter().chain(["nested"]) {
+        assert!(!job.workspace.join(file).exists(), "{file}");
+    }
+    for file in kept.into_iter().chain(["we ird/new", "out/deps/new"]) {
+        assert!(job.workspace.join(file).is_file(), "{file}");
+    }
+    assert_eq!(fs::read_to_string(job.workspace.join("Cargo.toml")).expect("the code"), "manifest 1");
+    assert_eq!(in_workspace(&job, &["status", "--porcelain"]), "?? out/\n?? \"we ird/\"");
+
+    // The target directory has another name, and no cache is wanted.
+    leave(&job, &["build/x", "target/x"]);
+    let mut command = job.command(&[&ONLY_CODE[..], &["--sha", &sha]].concat());
+    Ran::new(command.env("CARGO_TARGET_DIR", "build").output().expect("run ci-setup")).expect(0, &["ready"]);
+    assert!(job.workspace.join("build/x").is_file() && job.workspace.join("target/x").is_file());
+    assert!(!job.workspace.join("out").exists());
+}
+
+#[test]
+fn a_workspace_that_was_no_checkout_keeps_its_files() {
+    // Such as an artifact that an earlier step downloaded.
+    let job = Job::new("artifact");
+    leave(&job, &["artifact/x"]);
+    job.run(&ONLY_CODE).expect(0, &["ready"]);
+    assert!(job.workspace.join("artifact/x").is_file());
+}
+
+#[test]
+fn a_workspace_that_cant_be_cleaned_fails_the_code() {
+    let job = Job::new("unclean");
+    job.run(&ONLY_CODE).expect(0, &["ready"]);
+    leave(&job, &["locked/leftover.rs"]);
+    let mode = |mode| fs::set_permissions(job.workspace.join("locked"), fs::Permissions::from_mode(mode)).expect("chmod");
+    mode(0o555);
+    let ran = job.run(&ONLY_CODE);
+    mode(0o755);
+    ran.expect(3, &["code: failed: git clean: exit status: 1", "locked/leftover.rs"]);
+}
+
+/// A job whose commit has these two files.
+fn with_toolchain_files(toml: &str, other: Option<&str>) -> (Job, String) {
+    let job = Job::new("toolchain-files");
+    let mut sha = job.commit("rust-toolchain.toml", toml);
+    if let Some(other) = other {
+        sha = job.commit("rust-toolchain", other);
+    }
+    (job, sha)
+}
+
+#[test]
+fn two_toolchain_files_that_differ_are_refused() {
+    // Unlike the file of the job's first commit, so that there is something to commit.
+    let toml = "[toolchain]\nchannel = \"1.98.0\"\n";
+    let why = "rustup uses rust-toolchain, and the cache keys are made of rust-toolchain.toml";
+    for (skip, part) in [("deps", "toolchain"), ("toolchain", "deps")] {
+        let (job, sha) = with_toolchain_files(toml, Some("1.99.1\n"));
+        let args = ["--skip", skip, "--sha", &sha, "--cache-failure", "warn"];
+        job.run(&args).expect(4, &[&format!("{part}: failed: "), why]);
+        assert!(job.outputs().contains(&format!("{part}=failed\n{part}-key=\n")), "{}", job.outputs());
+        assert!(!job.home.join("rustup.log").exists());
+        // Without a cache there is no key to be wrong.
+        job.run(&[&ONLY_CODE[..], &["--sha", &sha]].concat()).expect(0, &["ready"]);
+
+        let (job, sha) = with_toolchain_files(toml, Some(toml));
+        job.run(&["--skip", skip, "--sha", &sha]).expect(0, &["ready"]);
+    }
+}
+
+#[test]
+fn warns_of_a_toolchain_that_the_key_doesnt_pin() {
+    let run = |toml: &str, says: &[&str]| {
+        let (job, sha) = with_toolchain_files(toml, None);
+        let ran = job.run(&["--skip", "deps", "--sha", &sha]);
+        ran.expect(0, says);
+        assert_eq!(ran.said.contains("::warning"), !says.is_empty(), "{}", ran.said);
+    };
+    run("[toolchain]\nchannel = \"1.98.0\"\n", &[]);
+    run("[toolchain]\nchannel = \"1.99\"\n", &["::warning title=ci-setup::rust-toolchain.toml pins 1.99, which moves"]);
+    run("[toolchain]\ncomponents = [\"clippy\"]\n", &["::warning title=ci-setup::no channel is found in rust-toolchain.toml"]);
+
+    let job = Job::new("toolchain-variable");
+    let run = |value: &str| Ran::new(job.command(&["--skip", "deps"]).env("RUSTUP_TOOLCHAIN", value).output().expect("run ci-setup"));
+    let ran = run("1.97.0");
+    ran.expect(0, &["::warning title=ci-setup::RUSTUP_TOOLCHAIN is set"]);
+    assert!(!ran.said.contains("1.97.0"), "{}", ran.said);
+    let ran = run("1.99.1");
+    assert!(!ran.said.contains("::warning"), "{}", ran.said);
+}
+
+#[test]
+fn another_runner_images_dependencies_wont_do() {
+    let job = Job::new("image");
+    let run = |image: &str| {
+        let ran = job.command(&["--skip", "toolchain"]).env("ImageOS", image).output().expect("run ci-setup");
+        Ran::new(ran)
+    };
+    let deps = || archive(&[Item::File("target/x", b"x")]);
+    // Saved by a runner that names no image, as every entry was before the image counted.
+    job.cache(DEPS_KEY, deps(), Network::Good);
+    run("ubuntu24").expect(0, &["deps: miss"]);
+    let key = deps_key(&job);
+    assert!(key.starts_with("deps-Linux-X64-test-") && key.len() == DEPS_KEY.len(), "{key}");
+    job.cache(&key, deps(), Network::Good);
+    run("ubuntu24").expect(0, &[&format!("deps: hit: {key}")]);
+    run("ubuntu26").expect(0, &["deps: miss"]);
+    run("").expect(0, &[&format!("deps: hit: {DEPS_KEY}")]);
 }
 
 #[test]

@@ -48,12 +48,76 @@ pub(crate) fn toolchain_lookup(prefix: &str, paths: &[&str], toolchain_file: &[u
     Lookup { key: format!("{prefix}{}", hash_files(&[toolchain_file])), fallbacks: Vec::new(), version: cache_version(paths) }
 }
 
+/// What of the machine and the toolchain the dependencies were built with.
+#[derive(Clone, Copy)]
+pub(crate) struct Built<'a> {
+    pub(crate) toolchain_file: &'a [u8],
+    /// The runner's image, if it says which: `ubuntu24`.
+    pub(crate) image: Option<&'a str>,
+}
+
 /// `lockfile` and `manifests` say what those files are. Falls back to the same lockfile's dependencies, then
-/// to any, but never to another toolchain's: cargo would build all of them again.
-pub(crate) fn deps_lookup(prefix: &str, paths: &[&str], toolchain_file: &[u8], lockfile: &str, manifests: &str) -> Lookup {
-    let toolchain = format!("{prefix}{}-", &hash_files(&[toolchain_file])[..16]);
+/// to any, but never to another toolchain's: cargo would build all of them again. Nor to another image's: a build
+/// script that looked at the system's libraries would not run again.
+pub(crate) fn deps_lookup(prefix: &str, paths: &[&str], built: Built<'_>, lockfile: &str, manifests: &str) -> Lookup {
+    let built: Vec<_> = [built.toolchain_file].into_iter().chain(built.image.map(str::as_bytes)).collect();
+    let toolchain = format!("{prefix}{}-", &hash_files(&built)[..16]);
     let locked = format!("{toolchain}{lockfile}-");
     Lookup { key: format!("{locked}{manifests}"), fallbacks: vec![locked, toolchain], version: cache_version(paths) }
+}
+
+/// Why the toolchain rustup uses can be another than the one saved under the key of this `rust-toolchain.toml`, if it
+/// can. `variable` is `RUSTUP_TOOLCHAIN`, which rustup heeds before any file. Its value is not in the answer.
+pub(crate) fn unpinned(toolchain_file: &[u8], variable: Option<&str>) -> Option<String> {
+    let text = String::from_utf8_lossy(toolchain_file);
+    let channel = channel(&text);
+    // `1.99.1-x86_64-unknown-linux-gnu` is the same as `1.99.1`, and `nightly-2026-12-13` is not `nightly`.
+    let is_channel = |name: &str| {
+        let host = channel.and_then(|channel| name.strip_prefix(channel));
+        host.is_some_and(|host| host.is_empty() || host.strip_prefix('-').is_some_and(|h| h.starts_with(|c: char| c.is_ascii_alphabetic())))
+    };
+    if variable.is_some_and(|name| !is_channel(name)) {
+        let what = "RUSTUP_TOOLCHAIN is set to another toolchain than rust-toolchain.toml, and rustup uses that one";
+        return Some(format!("{what}: the cache key is made of the file, so skip `toolchain` and `deps` here, or unset it"));
+    }
+    match channel {
+        None => Some(
+            "no channel is found in rust-toolchain.toml, so its cache key may pin no toolchain: name a version, such as 1.99.1".to_owned(),
+        ),
+        Some(channel) if moves(channel) => {
+            Some(format!("rust-toolchain.toml pins {channel}, which moves, and a saved toolchain doesn't: name a version, such as 1.99.1"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The `channel` of a `rust-toolchain.toml` that has it on a line of its own, as everyone writes it.
+fn channel(text: &str) -> Option<&str> {
+    let mut table = "";
+    text.lines().map(str::trim).find_map(|line| {
+        if let Some(header) = line.strip_prefix('[') {
+            table = header.split(']').next().unwrap_or_default().trim();
+            return None;
+        }
+        let (name, value) = line.split_once('=')?;
+        let name = name.trim().trim_matches(['"', '\'']);
+        if !matches!((table, name), ("toolchain", "channel") | ("", "toolchain.channel")) {
+            return None;
+        }
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        value[1..].split_once(quote).map(|(channel, _)| channel)
+    })
+}
+
+/// Whether this channel gets new releases, as rustup's `is_tracking` says: `stable`, `1.99`, `1.99.1-beta`.
+fn moves(channel: &str) -> bool {
+    let mut parts = channel.split('-');
+    let (version, next) = (parts.next().unwrap_or_default(), parts.next());
+    // `nightly-2026-12-13`
+    let dated = channel.split('-').any(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_digit()));
+    let is_version = version.starts_with(|c: char| c.is_ascii_digit());
+    !dated && (matches!(version, "stable" | "beta" | "nightly") || (is_version && (version.split('.').count() < 3 || next == Some("beta"))))
 }
 
 /// One hash for the files besides the lockfile that decide how cargo builds the dependencies: features and
@@ -118,7 +182,9 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_nearest_but_not_to_another_toolchain() {
-        let key = |toolchain: &[u8], lock, manifests| deps_lookup("deps-", &["target"], toolchain, lock, manifests);
+        let built =
+            |toolchain_file, image, lock, manifests| deps_lookup("deps-", &["target"], Built { toolchain_file, image }, lock, manifests);
+        let key = |toolchain, lock, manifests| built(toolchain, Some("ubuntu24"), lock, manifests);
         let old = key(b"1.99", "old", "old");
         // Which fallbacks find `old`, in the order the service tries them.
         let finds = |new: &Lookup| new.fallbacks.iter().map(|f| old.key.starts_with(f)).collect::<Vec<_>>();
@@ -126,11 +192,65 @@ mod tests {
             (key(b"1.99", "old", "new"), [true, true]),
             (key(b"1.99", "new", "old"), [false, true]),
             (key(b"1.100", "old", "old"), [false, false]),
+            (built(b"1.99", Some("ubuntu26"), "old", "old"), [false, false]),
+            (built(b"1.99", None, "old", "old"), [false, false]),
         ] {
             assert_ne!(old.key, new.key);
             assert_eq!(finds(&new), found, "{new:?}");
         }
         assert_eq!(toolchain_lookup("t-", &["x"], b"1.99").fallbacks.len(), 0);
+    }
+
+    #[test]
+    fn finds_the_channel() {
+        for (text, want) in [
+            ("[toolchain]\nchannel = \"1.99.1\"\n", Some("1.99.1")),
+            ("# channel = \"1.98.0\"\r\n[ toolchain ] # x\r\n  channel='1.99.1' # not \"1.98.0\"\r\n", Some("1.99.1")),
+            ("[toolchain]\ncomponents = [\n  \"clippy\",\n]\n\"channel\" = \"nightly\"", Some("nightly")),
+            ("toolchain.channel = \"1.99.1\"", Some("1.99.1")),
+            ("[other]\nchannel = \"1.98.0\"\n[toolchain]\nprofile = \"minimal\"\n", None),
+            ("[toolchain]\npath = \"/opt/rust\"\n", None),
+            ("[toolchain]\nchannel = 1.99\n", None),
+            ("", None),
+        ] {
+            assert_eq!(channel(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn knows_a_channel_that_moves() {
+        for (channel, want) in [
+            ("stable", true),
+            ("nightly-aarch64-apple-darwin", true),
+            ("1.99", true),
+            ("1", true),
+            ("1.99-x86_64-unknown-linux-gnu", true),
+            ("1.100.0-beta", true),
+            ("1.99.1", false),
+            ("1.99.1-x86_64-unknown-linux-gnu", false),
+            ("1.100.0-beta.2", false),
+            ("nightly-2026-12-13", false),
+            ("beta-2026-12-13-aarch64-apple-darwin", false),
+            ("my-own", false),
+        ] {
+            assert_eq!(moves(channel), want, "{channel}");
+        }
+    }
+
+    #[test]
+    fn a_variable_for_another_toolchain_is_told() {
+        let told = |channel: &str, variable| unpinned(format!("toolchain.channel = \"{channel}\"").as_bytes(), Some(variable)).is_some();
+        for (channel, variable, want) in [
+            ("1.99.1", "1.99.1", false),
+            ("1.99.1", "1.99.1-aarch64-apple-darwin", false),
+            ("1.99.1", "1.99.10", true),
+            ("1.99.1", "stable", true),
+            ("nightly-2026-12-13", "nightly", true),
+        ] {
+            assert_eq!(told(channel, variable), want, "{channel} and {variable}");
+        }
+        let why = unpinned(b"toolchain.channel = \"nightly\"", Some("nightly-2026-12-13")).expect("another one");
+        assert!(why.starts_with("RUSTUP_TOOLCHAIN") && !why.contains("2026"), "{why}");
     }
 
     #[test]
