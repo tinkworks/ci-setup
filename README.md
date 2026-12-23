@@ -333,7 +333,9 @@ The action's `tools` input names them, and passes `--tools-file` with the `tools
 Empty means no tools, and nothing is downloaded. A repository has one pin for ci-setup and for every tool: a
 `tools.json` committed on `main` ships in the next release's tree, so the one Dependabot pull request that moves the
 ci-setup pin moves the binary and every tool together. A new version of a tool reaches a repository with the next
-ci-setup release, and a repository can't name another version of one tool.
+ci-setup release, and a repository can't name another version of one tool. The workflow
+[Tool pins](.github/workflows/tool-pins.yml) fails, once a day, while a pin on `main` isn't the tool's latest release;
+`scripts/tool-pins.py update` moves the pins.
 
 ## A workspace that is used again
 

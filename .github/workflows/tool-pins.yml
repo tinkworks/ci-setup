@@ -1,0 +1,31 @@
+name: Tool pins
+
+# Fails while tools.json pins anything but the latest release of a sibling tool, or another SHA-256 than the
+# release's: the next ci-setup release would hand those pins to the repositories that get their tools from it. To move
+# them, run `scripts/tool-pins.py update` and open a pull request. Not a job of ci.yml: a tool's release would turn every open
+# pull request red, and main too, which the Release workflow needs green.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  pull_request:
+    paths: [tools.json, scripts/tool-pins.py, .github/workflows/tool-pins.yml]
+  workflow_dispatch:
+
+concurrency:
+  group: tool-pins-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tool-pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/tool-pins.py check
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # only for the API's rate limit: the releases are public

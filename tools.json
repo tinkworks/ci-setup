@@ -2,43 +2,43 @@
   "releases": "https://github.com/tinkworks",
   "tools": {
     "ci-verdict": {
-      "version": "0.4.1",
+      "version": "0.4.3",
       "sha256": {
-        "x86_64-unknown-linux-musl": "a40bd43a0ee112396d917fe81edbfa757ef852971cfaf1dd52e442f3dfc5eb1e",
-        "aarch64-unknown-linux-musl": "d807b9781b4b8f506efe915413c2b0374fe6de9dd95ca12cdba33f43a5545695",
-        "aarch64-apple-darwin": "e03691630205bc9eba4334593b3f0f209bfd3811bbcfc5e17de7ee53c1623900"
+        "x86_64-unknown-linux-musl": "015bd6df4d63a185173693a54735a956e0881c05ee582c73b54a185570d916ff",
+        "aarch64-unknown-linux-musl": "0dea2f773093b30637de8ac41899227105ac4039e532fef868df13e7dbc65799",
+        "aarch64-apple-darwin": "b55d22de124a5a5fb0118a02c7e9255d0f6f155c2d20f15e88f31e1224e4a63f"
       }
     },
     "lock-rules": {
-      "version": "0.5.1",
+      "version": "0.5.4",
       "sha256": {
-        "x86_64-unknown-linux-musl": "ca8f4272f9975f0fc5211da7e0541620d40ee366d385a8897f75157799539d74",
-        "aarch64-unknown-linux-musl": "02bdd08b080c418cbdc776cd61eb141f16e7ea683b76dc2ee1a729a0a0bad98d",
-        "aarch64-apple-darwin": "6bfb6207e0c4409ed726e743e5d9d20b95bb915e1006b3b90fb1d774e39000f1"
+        "x86_64-unknown-linux-musl": "0722714fe3e3830a3328403fee5052d05c8b3811b0e0f22d50ae66be981b98d1",
+        "aarch64-unknown-linux-musl": "5b1ccc147062355fbbe25cdc294cb0637b7aa271ba3a1e340a7f599dff061c96",
+        "aarch64-apple-darwin": "094a7aa4fbbf5d3ee6d901bdef03db7f22bb302d9281105ae63f78e2e367cbf3"
       }
     },
     "one-unit": {
-      "version": "0.3.1",
+      "version": "0.3.7",
       "sha256": {
-        "x86_64-unknown-linux-musl": "c4721afd1a0a9f0e562f2c7fe9dde9ce65fe4f3415fe2383314a322dee507eae",
-        "aarch64-unknown-linux-musl": "27fea01f3f11185e254cb17c909b9b43078e17f1cd77e56713e6d0867544e056",
-        "aarch64-apple-darwin": "056282acb1555c503c387c192227c423ead112961256126f21993bba84dc2af1"
+        "x86_64-unknown-linux-musl": "a610712f61c369d48e6d82ad5d4ababb944ceceb5558ae6ca21ea227bb9a58c1",
+        "aarch64-unknown-linux-musl": "da71625698de855cb7a533b41a1d91c3c1b4398997d9920efa66e40711700242",
+        "aarch64-apple-darwin": "1a984915c2aff4ad0cdf2d3ebd53ebc728426ee4dead7032ac36c6db6b162790"
       }
     },
     "release-plan": {
-      "version": "0.4.2",
+      "version": "0.4.9",
       "sha256": {
-        "x86_64-unknown-linux-musl": "629ffb31861f2a57bab33a67fe37dee8b9f3fa29b9834fc022b8474cf89e852c",
-        "aarch64-unknown-linux-musl": "b4387f9b044634a20aaf879a3d4d6bf3a603f6d145f426163216588982d5f187",
-        "aarch64-apple-darwin": "2819addb70625443f272f4ae1dd25833379702d6cedde3bc98d657ff1f69205f"
+        "x86_64-unknown-linux-musl": "5886df8f03080eb16c3e0f9ca87a5bd637fc5cbb91c8d1e6a0e76e4c26f38c87",
+        "aarch64-unknown-linux-musl": "1327d9a57473884a988622e537c794e431bd9762aaf32a564018fcc616ae513a",
+        "aarch64-apple-darwin": "d95636a06540ceaf7859a276429726aa283ef87af0d8a4002a85ff5cf905689b"
       }
     },
     "repo-rules": {
-      "version": "0.4.0",
+      "version": "0.5.3",
       "sha256": {
-        "x86_64-unknown-linux-musl": "f93a8a5fde6be32ed47d503aafeb5038a031a5727ec5cb8b711dd9b17d9d0fd7",
-        "aarch64-unknown-linux-musl": "ca625a60bb13587eda9ee9b7006db4dbb3493160f436c73d65a30a5e0cc1e477",
-        "aarch64-apple-darwin": "ba51132afa110ab8d93781e504226084cae80b2954ec4d4f3a7e56c64e0b780a"
+        "x86_64-unknown-linux-musl": "4cfcc02942f913c8d62bbe9cfc3e278382bed7c05fd35242aa69779ff475ea2c",
+        "aarch64-unknown-linux-musl": "70db4673fcc6a7fa25d291b06621fddec0375ba0f6d36ccec3864e8270e92f25",
+        "aarch64-apple-darwin": "ba1dd737e81e22209108e454285296a3695eb32a5af6b98cf659e88c19852a3a"
       }
     }
   }
