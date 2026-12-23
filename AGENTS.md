@@ -48,10 +48,13 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.
 - `action.yml`, `index.js`, `binary.json`, `tools.json`: the action, its launcher, the release it pins, and the
   sibling tools' versions and SHA-256s that this release names.
-- `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
-  and node.
+- `tests/cli.rs`, `tests/fake/`: the built binary, the action and `scripts/tool-pins.py` against a fake GitHub on this
+  machine. Needs git, node and python3.
 - `scripts/pinned-binary.sh`, `ci/tools.txt`, `ci/tools.sha256`: the released release-plan that the Release workflow
   and ci.yml's `scope` job run.
+- `scripts/tool-pins.py`, `.github/workflows/tool-pins.yml`: `check` fails when a pin in `tools.json` isn't the tool's
+  latest release or its SHA-256 isn't the release's, daily and on a pull request that changes the pins. `update` moves
+  the pins. `ci/tools.txt` is not its: the template's copy.
 - `scripts/bench.py`: times it against the same work one after another, from a server on this machine.
 - `.github/workflows/try.yml`: by hand, the same against GitHub's own cache service.
 
@@ -92,6 +95,9 @@ Dispatching the Release workflow publishes main's newest green commit, and its b
 next version. Do it without asking once the version is ready and has proven its value:
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes. The workflow runs the released
 release-plan that `ci/tools.txt` pins (`scripts/pinned-binary.sh`), never the one in the tree.
+
+Before dispatching, run `scripts/tool-pins.py check`: the release ships the `tools.json` of the commit it tags. When a
+pin is behind, first merge a pull request with what `scripts/tool-pins.py update` writes.
 
 Here the release run makes the tag's commit: a child of the released commit C that changes only `binary.json` (the
 version and the three SHA-256s), made with the git data API by `ci-setup pin`, and the `release` job tags

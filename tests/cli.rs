@@ -927,6 +927,100 @@ fn gets_the_sibling_tools() {
     assert_eq!(job.path_additions(), "");
 }
 
+/// Runs `scripts/tool-pins.py` on the job's `tools.json`, with the job's server as GitHub's API too.
+fn tool_pins(job: &Job, command: &str) -> Ran {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/tool-pins.py");
+    let mut python = Command::new("python3");
+    python.arg(script).args([command, "--file"]).arg(job.dir.join("tools.json"));
+    python.env("GITHUB_API_URL", format!("{}/api", job.releases())).env("GITHUB_TOKEN", TOKEN);
+    Ran::new(python.output().expect("run python3"))
+}
+
+/// Makes `version` the latest release of a tool: its archive, and GitHub's answer with the SHA-256 given, or its own.
+fn latest_release(job: &Job, name: &str, version: &str, digest: Option<&str>) {
+    let target = TARGET.expect("a build for this machine");
+    let archive = tool_archive(name, version);
+    let file = format!("{name}-{target}-v{version}.tar.gz");
+    let digest = digest.map_or_else(|| format!("sha256:{}", sha256(&archive)), str::to_owned);
+    let answer = json!({"tag_name": format!("v{version}"), "assets": [{"name": file, "digest": digest}]});
+    job.release(&format!("api/repos/releases/{name}/releases/latest"), answer.to_string().into_bytes());
+    job.release(&format!("{name}/releases/download/v{version}/{file}"), archive);
+}
+
+#[test]
+fn tool_pins_fails_on_a_pin_that_is_behind_and_moves_it() {
+    if TARGET.is_none() {
+        return;
+    }
+    let job = Job::new("tool-pins");
+    let pins = tools(&job, &[("repo-rules", "0.9.0", None), ("lock-rules", "0.5.1", None)]);
+    let read = || fs::read_to_string(&pins).expect("read");
+    let before = read();
+    latest_release(&job, "repo-rules", "0.9.0", None);
+    latest_release(&job, "lock-rules", "0.5.1", None);
+    tool_pins(&job, "check").expect(0, &["repo-rules: 0.9.0, the latest", "lock-rules: 0.5.1, the latest"]);
+
+    // 0.10.0 is above 0.9.0. A check changes nothing.
+    latest_release(&job, "repo-rules", "0.10.0", None);
+    tool_pins(&job, "check").expect(1, &["::error::repo-rules: pins 0.9.0, the latest release is 0.10.0", "lock-rules: 0.5.1, the latest"]);
+    assert_eq!(read(), before);
+    tool_pins(&job, "update").expect(0, &["repo-rules: 0.9.0 -> 0.10.0"]);
+    tool_pins(&job, "check").expect(0, &["repo-rules: 0.10.0, the latest"]);
+    // The binary takes what was written.
+    job.run(&["--skip", "toolchain", "--skip", "deps", "--tools-file", &pins, "--tool", "repo-rules"]).expect(0, &["repo-rules: 0.10.0"]);
+    assert_eq!(later_step(&job, "repo-rules"), "repo-rules 0.10.0\n");
+
+    // A latest release below the pin: said, never followed back.
+    let moved = read();
+    latest_release(&job, "repo-rules", "0.9.1", None);
+    for command in ["check", "update"] {
+        tool_pins(&job, command).expect(1, &["::error::repo-rules: pins 0.10.0, newer than the latest release 0.9.1"]);
+    }
+    assert_eq!(read(), moved);
+}
+
+#[test]
+fn tool_pins_never_passes_or_writes_what_it_cant_check() {
+    if TARGET.is_none() {
+        return;
+    }
+    let job = Job::new("tool-pins-refuses");
+    let other = "0".repeat(64);
+    let pins = tools(&job, &[("lock-rules", "0.5.1", None), ("repo-rules", "0.4.0", Some(&other))]);
+    let before = fs::read_to_string(&pins).expect("read");
+    latest_release(&job, "lock-rules", "0.5.4", None);
+    let both = |code: i32, says: &str| {
+        for command in ["check", "update"] {
+            tool_pins(&job, command).expect(code, &[says]);
+            // Not even the tool that could move: all or nothing.
+            assert_eq!(fs::read_to_string(&pins).expect("read"), before);
+        }
+    };
+    // The right version with another SHA-256 than the release's.
+    latest_release(&job, "repo-rules", "0.4.0", None);
+    both(1, &format!("::error::repo-rules: pins SHA-256 {other}"));
+    // No SHA-256 from GitHub, a tag that is no version, an answer of another shape, and no answer.
+    latest_release(&job, "repo-rules", "0.4.0", Some(""));
+    both(3, "::error::repo-rules: can't tell: release 0.4.0 has no repo-rules-");
+    latest_release(&job, "repo-rules", "0.5.0-rc.1", None);
+    both(3, "is not a version like 1.2.3");
+    job.release("api/repos/releases/repo-rules/releases/latest", b"[]".to_vec());
+    both(3, "::error::repo-rules: can't tell: TypeError");
+    job.server.lock().expect("lock").files.remove("/releases/api/repos/releases/repo-rules/releases/latest");
+    both(3, "the server answered 404");
+
+    // An archive that isn't what GitHub says it is.
+    latest_release(&job, "repo-rules", "0.5.0", Some(&format!("sha256:{other}")));
+    tool_pins(&job, "update").expect(1, &[&format!("GitHub shows {other}"), "is as it was"]);
+    assert_eq!(fs::read_to_string(&pins).expect("read"), before);
+
+    // Pins that can't be read, or that pin nothing, are no pass either.
+    for text in ["", "{}", "[]", r#"{"releases": "https://x/y", "tools": {}}"#] {
+        fs::write(&pins, text).expect("write");
+        tool_pins(&job, "check").expect(3, &["::error::", "tools.json"]);
+    }
+}
+
 #[test]
 fn the_action_gets_the_tools_its_input_names() {
     if TARGET.is_none() {
