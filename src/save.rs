@@ -6,8 +6,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
@@ -87,15 +88,36 @@ fn this_job() -> Value {
 pub(crate) fn leave(all: Vec<Found>, sha: &str) -> Result<(), Failure> {
     let Ok(temp) = var("RUNNER_TEMP") else { return Ok(()) };
     let temp = Path::new(&temp);
-    add(temp, all, sha).map_err(|e| Failure::new(Kind::Disk, format!("{}: {e}", state_file(temp).display())))
+    add(temp, all, sha, LOCK_WAIT).map_err(|e| Failure::new(Kind::Disk, format!("{}: {e}", state_file(temp).display())))
 }
 
-fn add(temp: &Path, mut all: Vec<Found>, sha: &str) -> io::Result<()> {
+/// How long a setup step waits for the lock. Another one holds it only while it reads and writes one small file, so who
+/// has it for longer is no setup step.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// `dir`, locked until it is dropped, or `None` when that takes longer than `limit`. Where the disk has no locks it isn't
+/// locked: steps that run one after another don't need it.
+fn locked(dir: File, limit: Duration) -> Option<File> {
+    let (done, wait) = mpsc::channel();
+    // Not joined: a network folder whose lock service is gone never answers, not even to a question that doesn't wait. A
+    // lock that comes too late is dropped with `dir`.
+    thread::spawn(move || {
+        let _ = dir.lock();
+        let _ = done.send(dir);
+    });
+    wait.recv_timeout(limit).ok()
+}
+
+fn add(temp: &Path, mut all: Vec<Found>, sha: &str, limit: Duration) -> io::Result<()> {
     fs::create_dir_all(temp)?;
     // Two setup steps at the same time would each write what the other one didn't read. Locks the directory, so that
-    // no file is left. Where the disk has no locks, steps that run one after another don't need it.
-    let lock = File::open(temp)?;
-    let _ = lock.lock();
+    // no file is left.
+    let lock = locked(File::open(temp)?, limit);
+    if lock.is_none() {
+        // What can be lost is what another setup step finds right now, and then a cache isn't saved.
+        let (temp, limit) = (temp.display(), limit.as_secs());
+        say::warn(&format!("another process still has a lock on {temp} after {limit} s: what this step found is written without it"));
+    }
     let file = state_file(temp);
     let (mut parts, mut paths) = match earlier(&file) {
         Ok(Earlier::Parts(parts, paths)) => (parts, paths),
@@ -436,13 +458,15 @@ mod tests {
 
     use super::*;
 
-    /// Each reads the file, adds its part and writes it.
-    #[test]
-    fn setup_steps_at_the_same_time_keep_each_others_parts() {
+    /// A directory that doesn't exist yet, for the test `name`.
+    fn scratch(name: &str) -> PathBuf {
         // `CARGO_TARGET_TMPDIR`, found from target/debug/deps/<test>: cargo names it only to integration tests.
         let test = env::current_exe().expect("the test's path");
-        let temp = test.ancestors().nth(3).expect("target").join(format!("tmp/same-time-{}", process::id()));
-        let found = |part: &'static str| Found {
+        test.ancestors().nth(3).expect("target").join(format!("tmp/{name}-{}", process::id()))
+    }
+
+    fn found(part: &'static str) -> Found {
+        Found {
             part,
             word: "miss",
             key: "k".to_owned(),
@@ -451,7 +475,33 @@ mod tests {
             sha: "1".to_owned(),
             prefix: String::new(),
             image: String::new(),
-        };
+        }
+    }
+
+    /// The lock had no time limit, so a process that kept one on `RUNNER_TEMP` held the job until its own timeout.
+    #[test]
+    fn a_lock_that_another_process_keeps_is_waited_for_only_so_long() {
+        let temp = scratch("held-lock");
+        fs::create_dir_all(&temp).expect("mkdir");
+        let open = || File::open(&temp).expect("open");
+        // As another process has it: a lock belongs to the open file, and this one is opened apart.
+        let other = open();
+        other.lock().expect("lock");
+        assert!(locked(open(), Duration::ZERO).is_none());
+        add(&temp, vec![found("deps")], "1", Duration::ZERO).expect("write");
+        assert!(matches!(earlier(&state_file(&temp)), Ok(Earlier::Parts(parts, _)) if parts.len() == 1), "written all the same");
+        // One that is released in time is waited for, and then held.
+        other.unlock().expect("unlock");
+        let lock = locked(open(), LOCK_WAIT).expect("a lock");
+        assert!(open().try_lock().is_err());
+        drop(lock);
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    /// Each reads the file, adds its part and writes it.
+    #[test]
+    fn setup_steps_at_the_same_time_keep_each_others_parts() {
+        let temp = scratch("same-time");
         let lost = (0..100).find(|_| {
             let _ = fs::remove_file(state_file(&temp));
             let both = Barrier::new(PARTS.len());
@@ -460,7 +510,7 @@ mod tests {
                     let (temp, both) = (&temp, &both);
                     s.spawn(move || {
                         both.wait();
-                        add(temp, vec![found(part)], "1").expect("write");
+                        add(temp, vec![found(part)], "1", LOCK_WAIT).expect("write");
                     });
                 }
             });
