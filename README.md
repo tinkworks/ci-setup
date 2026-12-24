@@ -100,10 +100,13 @@ Outputs: `toolchain` and `deps`, each `saved`, `exists` (there is such an entry,
   gets the entry refused here, by name, before anything is sent: every restore would refuse it, and an entry is never
   overwritten.
 - A toolchain without `bin/rustc`, as a failed rustup leaves it, is refused here too, by name.
-- With several setup steps in one job, each keeps what the earlier ones found for the parts it skips. When two ask for the
-  same part with another key, other paths or another commit, or a later one checks out another commit, nothing says which
-  key fits what is on disk: unless there were only hits, that part is `failed` and not saved, and the log says why. Then
-  save it with `actions/cache/save`, as below.
+- With several setup steps in one job, each keeps what the earlier ones found for the parts it skips. Nothing says which key
+  fits what is on disk when two ask for the same part with another key or other paths, or when a later one skips the part
+  and checks out another commit. Two commits with the same key are fine; where GitHub's API failed and a step got no key,
+  the prefix, the runner's image and the commit have to be the same instead. Unless there were only hits, that part is
+  then `failed` and not saved, and the log says why. Save it with `actions/cache/save`, as below.
+- When the setup step's file is missing, or is another job's or another release's, the step fails with exit code 2, also
+  with `cache-failure: warn`: no run would save anything until the workflow is corrected.
 - After an entry was refused, `save` fills the key that replaces it: the setup step's `-again`.
 - The archive is written under `RUNNER_TEMP` first, so the disk needs room for it.
 - The entries are `actions/cache`'s: the same version, names and compression, so `actions/cache/restore` finds them.
