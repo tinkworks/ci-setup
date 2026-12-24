@@ -29,7 +29,7 @@ jobs:
           archive=try/releases/vtry/ci-setup-$target-vtry.tar.gz
           mkdir -p "$(dirname "$archive")"
           tar -czf "$archive" -C target/release ci-setup
-          cp action.yml index.js try/
+          cp -R action.yml index.js save try/
           jq -n --arg target "$target" --arg sha256 "$(sha256sum "$archive" | cut -d' ' -f1)" \
             '{releases: "http://127.0.0.1:8000/releases", version: "try", sha256: {($target): $sha256}}' >try/binary.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -81,14 +81,23 @@ jobs:
           TOOLCHAIN: ${{ steps.setup.outputs.toolchain }}
           DEPS: ${{ steps.setup.outputs.deps }}
       - run: cargo build --locked
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.setup.outputs.toolchain-path }}
-          key: ${{ steps.setup.outputs.toolchain-key }}
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.setup.outputs.deps-path }}
-          key: ${{ steps.setup.outputs.deps-key }}
+      # `full` restores these with ci-setup, and `before` with actions/cache.
+      - id: save
+        uses: ./try/save
+        with: &save
+          on: always
+          cache-failure: fail
+      - run: test "$TOOLCHAIN $DEPS" = "saved saved"
+        env:
+          TOOLCHAIN: ${{ steps.save.outputs.toolchain }}
+          DEPS: ${{ steps.save.outputs.deps }}
+      - id: again
+        uses: ./try/save
+        with: *save
+      - run: test "$TOOLCHAIN $DEPS" = "exists exists"
+        env:
+          TOOLCHAIN: ${{ steps.again.outputs.toolchain }}
+          DEPS: ${{ steps.again.outputs.deps }}
     outputs:
       toolchain-path: ${{ steps.setup.outputs.toolchain-path }}
       toolchain-key: ${{ steps.setup.outputs.toolchain-key }}

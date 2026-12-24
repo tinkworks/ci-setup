@@ -260,6 +260,56 @@ impl Cache<'_> {
         });
         answer.map_err(|why| Failure::new(Kind::Cache, format!("looking up {}: {why}", lookup.key)))
     }
+
+    /// Asks to save under the lookup's key and version. Gives the signed URL to send the archive to, a credential, or
+    /// `None` when there is such an entry or another job is making it.
+    pub(crate) fn reserve(&self, entry: &Lookup) -> Result<Option<String>, Failure> {
+        let ask = json!({"key": entry.key, "version": entry.version});
+        let answer = with_retries(|| match self.ask("CreateCacheEntry", &ask)? {
+            Some(answer) => {
+                let url = answer.get("signed_upload_url").or_else(|| answer.get("signedUploadUrl")).and_then(Value::as_str);
+                url.map(|url| Some(url.to_owned())).ok_or_else(|| Miss::Retry("the cache service's answer makes no sense".to_owned()))
+            }
+            None => Ok(None),
+        });
+        answer.map_err(|why| Failure::new(Kind::Cache, format!("asking to save {}: {why}", entry.key)))
+    }
+
+    /// Says that all of the archive is there. Until then there is no entry.
+    pub(crate) fn finish(&self, entry: &Lookup, size: u64) -> Result<(), Failure> {
+        // protobuf's JSON writes 64 bits as text.
+        let ask = json!({"key": entry.key, "version": entry.version, "size_bytes": size.to_string()});
+        let answer = with_retries(|| match self.ask("FinalizeCacheEntryUpload", &ask)? {
+            Some(_) => Ok(()),
+            None => Err(refused(409)),
+        });
+        answer.map_err(|why| Failure::new(Kind::Cache, format!("finishing {}: {why}", entry.key)))
+    }
+
+    /// One call that changes something. `None` is a conflict: 409.
+    fn ask(&self, method: &str, ask: &Value) -> Result<Option<Value>, Miss> {
+        let url = format!("{}/twirp/github.actions.results.api.v1.CacheService/{method}", self.url.trim_end_matches('/'));
+        let post = self.agent.post(&url).header("Content-Type", "application/json");
+        let mut res = post.header("Authorization", format!("Bearer {}", self.token)).send(ask.to_string()).map_err(|e| transport(&e))?;
+        match res.status().as_u16() {
+            200 => {
+                let body = res.body_mut().with_config().limit(MOST).read_to_vec().map_err(|e| transport(&e))?;
+                agreed(&body).map(Some)
+            }
+            409 => Ok(None),
+            status => Err(refused(status)),
+        }
+    }
+}
+
+/// Reads the service's answer to a call that changes something: without `ok` it said no, and may say why.
+fn agreed(body: &[u8]) -> Result<Value, Miss> {
+    let answer: Value = serde_json::from_slice(body).map_err(|_| Miss::Retry("the cache service's answer makes no sense".to_owned()))?;
+    if answer.get("ok") == Some(&Value::Bool(true)) {
+        return Ok(answer);
+    }
+    let why = answer.get("message").and_then(Value::as_str).filter(|why| !why.is_empty()).unwrap_or("it gave no reason");
+    Err(Miss::Final(format!("the cache service said no: {why}")))
 }
 
 /// Reads the service's answer. It spells names with underscores today; protobuf's JSON allows both.

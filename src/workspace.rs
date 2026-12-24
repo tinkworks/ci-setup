@@ -141,6 +141,7 @@ struct Members {
 fn metadata() -> Result<serde_json::Value, String> {
     let mut cargo = Command::new("cargo");
     cargo.args(["metadata", "--no-deps", "--format-version", "1", "--offline"]).stdin(Stdio::null());
+    cargo.env_remove("ACTIONS_RUNTIME_TOKEN").env_remove("GITHUB_TOKEN");
     let out = cargo.output().map_err(|e| format!("cargo metadata: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo metadata: {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
@@ -682,7 +683,7 @@ fn extract(cwd: &Path, tar_path: &Path, target: &Path) -> Result<(), String> {
 /// `trim`: the members' artifacts go, and with them everything in the target that is not a profile
 /// (or leads to or is in one), so only the dependencies stay. Cargo is understood first: a broken
 /// cargo deletes nothing.
-fn trim() -> u8 {
+pub(crate) fn trim() -> u8 {
     let target = target_dir();
     match fs::symlink_metadata(&target) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,

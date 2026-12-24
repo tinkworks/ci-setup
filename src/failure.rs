@@ -15,7 +15,7 @@ pub(crate) enum Kind {
     KeyFile = 4,
     /// GitHub's API, the cache service or a download failed. Not a miss: a miss is an answer.
     Cache = 5,
-    /// An archive is cut short, corrupt or not what its key promises.
+    /// An archive is cut short, corrupt or not what its key promises. In `save`: there is nothing to put in it.
     Damaged = 6,
     /// An archive names a path outside the places it may write.
     Outside = 7,
@@ -23,7 +23,8 @@ pub(crate) enum Kind {
     Rustup = 8,
     /// This machine's disk refused a write.
     Disk = 9,
-    /// `prune` got no cargo messages it can use, or none that fit the directory: it deleted nothing.
+    /// `prune` got no cargo messages it can use, or none that fit the directory: it deleted nothing. Also when `save`
+    /// could not trim the target directory.
     Prune = 10,
     /// A sibling tool could not be downloaded, its SHA-256 is not the pinned one, or `tar` could not unpack it.
     /// Never a warning: a check that can't run must not look like one that passed.

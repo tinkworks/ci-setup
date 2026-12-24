@@ -52,6 +52,7 @@ pub(crate) struct CacheRow {
 }
 
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "each is one thing that a test makes go wrong")]
 pub(crate) struct Server {
     /// The releases' archives.
     pub(crate) files: BTreeMap<String, Vec<u8>>,
@@ -89,7 +90,21 @@ pub(crate) struct Server {
     /// The shas the posted-to answers name.
     pub(crate) pin_new_tree: String,
     pub(crate) pin_new_commit: String,
+    /// The uploads asked for, by number: the ask, the blocks that came, and the list of them.
+    pub(crate) uploads: Vec<Upload>,
+    /// The first try to send each block fails.
+    pub(crate) uploads_fail_once: bool,
+    /// The service says no to every new entry, and why.
+    pub(crate) says_no: Option<&'static str>,
+    /// Another job is saving every key that is asked for.
+    pub(crate) all_taken: bool,
     served: BTreeMap<String, u32>,
+}
+
+pub(crate) struct Upload {
+    pub(crate) ask: Value,
+    pub(crate) blocks: BTreeMap<String, Vec<u8>>,
+    pub(crate) archive: Option<Vec<u8>>,
 }
 
 /// One job: its home, its workspace, and the GitHub it talks to.
@@ -237,10 +252,30 @@ impl Job {
 
     /// The same at a commit whose `Cargo.toml` says `source` and whose `binary.json` pins `version`.
     pub(crate) fn action_of(&self, source: &str, version: &str, sha256: Option<&str>, inputs: &[(&str, &str)]) -> Ran {
+        self.script_of("index.js", source, version, sha256, inputs)
+    }
+
+    /// The sub-action `save`, in a run for this event.
+    pub(crate) fn save_action(&self, event: &str, payload: &Value, inputs: &[(&str, &str)]) -> Ran {
+        self.event(event, payload);
+        self.script_of("save/index.js", "9.9.9", "9.9.9", None, inputs)
+    }
+
+    /// What the job's next steps are told they run for.
+    pub(crate) fn event(&self, name: &str, payload: &Value) {
+        fs::write(self.dir.join("event-name"), name)
+            .and_then(|()| fs::write(self.dir.join("event.json"), payload.to_string()))
+            .expect("write");
+    }
+
+    fn script_of(&self, script: &str, source: &str, version: &str, sha256: Option<&str>, inputs: &[(&str, &str)]) -> Ran {
         let target = TARGET.expect("a build for this machine");
         let (action, temp) = (self.dir.join("action"), self.dir.join("temp"));
         fs::create_dir_all(&temp).and_then(|()| fs::create_dir_all(&action)).expect("mkdir");
-        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("index.js"), action.join("index.js")).expect("copy");
+        fs::create_dir_all(action.join("save")).expect("mkdir");
+        for file in ["index.js", "save/index.js"] {
+            fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(file), action.join(file)).expect("copy");
+        }
         fs::write(action.join("Cargo.toml"), format!("[package]\nversion = \"{source}\"\n")).expect("write");
         // The pins of the tools that the job published, if it did.
         if self.dir.join("tools.json").is_file() {
@@ -262,7 +297,7 @@ impl Job {
         self.server.lock().expect("lock").files.insert(name, archive);
 
         let mut node = self.on_runner("node");
-        node.arg(action.join("index.js")).env("RUNNER_TEMP", temp).env("INPUT_TOKEN", TOKEN);
+        node.arg(action.join(script)).env("RUNNER_TEMP", temp).env("INPUT_TOKEN", TOKEN);
         node.envs(inputs.iter().map(|(name, value)| (format!("INPUT_{}", name.to_uppercase()), value)));
         Ran::new(node.output().expect("run node"))
     }
@@ -280,6 +315,9 @@ impl Job {
             .env("GITHUB_REPOSITORY", "owner/app")
             .env("GITHUB_SHA", &self.sha)
             .env("GITHUB_JOB", "test")
+            .env("GITHUB_EVENT_NAME", fs::read_to_string(self.dir.join("event-name")).unwrap_or_default())
+            .env("GITHUB_EVENT_PATH", self.dir.join("event.json"))
+            .env("GITHUB_REF", "refs/heads/main")
             .env("GITHUB_OUTPUT", self.dir.join("output"))
             .env("GITHUB_PATH", self.dir.join("path"))
             .env("RUNNER_OS", "Linux")
@@ -403,14 +441,25 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
         let length = file.len();
         (status, None, file, length)
     } else if path.starts_with("/twirp/") {
-        assert_eq!(path, "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL");
         assert_eq!(bearer, format!("Bearer {CACHE_TOKEN}"));
         let ask: Value = serde_json::from_slice(&body).expect("JSON");
-        let reply = find(&server, &ask, url).to_string().into_bytes();
-        server.asked.push(ask);
-        let status = if server.service_down { 500 } else { 200 };
+        let (status, reply) = match path.strip_prefix("/twirp/github.actions.results.api.v1.CacheService/").expect("the cache service") {
+            "GetCacheEntryDownloadURL" => {
+                let reply = find(&server, &ask, url);
+                server.asked.push(ask);
+                (200, reply)
+            }
+            "CreateCacheEntry" => reserve(&mut server, ask, url),
+            "FinalizeCacheEntryUpload" => finish(&mut server, &ask),
+            other => panic!("{other}"),
+        };
+        let status = if server.service_down { 500 } else { status };
+        let reply = reply.to_string().into_bytes();
         let length = reply.len();
         (status, None, reply, length)
+    } else if method == "PUT" {
+        assert_eq!(bearer, "");
+        (upload(&mut server, path, body), None, Vec::new(), 0)
     } else {
         // An archive's URL needs no token: its signature is in it.
         assert_eq!(bearer, "");
@@ -508,6 +557,43 @@ fn find(server: &Server, ask: &Value, url: &str) -> Value {
         }
         None => json!({"ok": false, "matched_key": "", "signed_download_url": ""}),
     }
+}
+
+fn reserve(server: &mut Server, ask: Value, url: &str) -> (u16, Value) {
+    if let Some(why) = server.says_no {
+        return (200, json!({"ok": false, "signed_upload_url": "", "message": why}));
+    }
+    if server.all_taken || server.entries.iter().any(|e| e.key == ask["key"]) || server.uploads.iter().any(|u| u.ask["key"] == ask["key"]) {
+        return (409, json!({"code": "already_exists", "msg": "cache entry with the same key, version, and scope already exists"}));
+    }
+    server.uploads.push(Upload { ask, blocks: BTreeMap::new(), archive: None });
+    (200, json!({"ok": true, "signed_upload_url": format!("{url}/upload/{}?sig=secret", server.uploads.len() - 1)}))
+}
+
+/// Only now there is an entry.
+fn finish(server: &mut Server, ask: &Value) -> (u16, Value) {
+    let upload = server.uploads.iter().rfind(|u| u.ask["key"] == ask["key"] && u.ask["version"] == ask["version"]).expect("a reservation");
+    let archive = upload.archive.clone().expect("the list of blocks");
+    assert_eq!(ask["size_bytes"], archive.len().to_string());
+    let key = ask["key"].as_str().expect("text").to_owned();
+    server.entries.push(Entry { key, archive, network: Network::Good });
+    (200, json!({"ok": true, "entry_id": "1"}))
+}
+
+/// As Azure's Put Block and Put Block List: the file is what the list names, in its order.
+fn upload(server: &mut Server, path: &str, body: Vec<u8>) -> u16 {
+    let (index, query) = path.strip_prefix("/upload/").and_then(|p| p.split_once("?sig=secret&comp=")).expect("a signed upload");
+    let index: usize = index.parse().expect("index");
+    if let Some(id) = query.strip_prefix("block&blockid=") {
+        let first = server.uploads[index].blocks.insert(id.replace("%3D", "="), body).is_none();
+        return if first && server.uploads_fail_once { 503 } else { 201 };
+    }
+    assert_eq!(query, "blocklist");
+    let list = String::from_utf8(body).expect("UTF-8");
+    let upload = &mut server.uploads[index];
+    let ids = list.split("<Latest>").skip(1).map(|part| part.split_once("</Latest>").expect("an id").0);
+    upload.archive = Some(ids.flat_map(|id| upload.blocks[id].clone()).collect());
+    201
 }
 
 /// Status, `Content-Range`, body, and how much of the body to send before hanging up.
