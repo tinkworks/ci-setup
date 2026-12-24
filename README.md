@@ -316,7 +316,9 @@ Four setup steps are ports of rust-build's `scripts/ci/` helpers, so a repositor
     `actionlint_<version>_<os>_<arch>.tar.gz` from rhysd/actionlint, and an existing `DIR/actionlint -version` at
     the pinned version is kept without downloading.
 
-  Exit codes: 0 done, 1 a pin, download, checksum or extraction failed, 2 bad usage.
+  Exit codes: 0 done, 1 a pin is missing or a file could not be read or written, 2 bad usage, 5 a download failed
+  after three tries (rerun the job), 11 an archive's SHA-256 is not the pinned one or it could not be unpacked. Up to
+  0.3.12, 5 and 11 were 1 too.
 - **`ci-setup apt <package>...`** installs Debian packages on a throwaway CI VM the way `apt-install.sh` did: no
   recommends, no fsync per file, no pty, no prompts, no needrestart, and the man-db marker (`MAN_DB_AUTO_UPDATE`,
   else `/var/lib/man-db/auto-update`) removed so no index rebuild follows. It tries the runner image's package index
@@ -335,6 +337,31 @@ Four setup steps are ports of rust-build's `scripts/ci/` helpers, so a repositor
   `.github/home-repository`) and no fork pull request is being built (`HEAD_REPO`). It prints a notice when the pool
   is used or skipped for a fork's PR, a warning naming both repositories when `REPO` isn't home, and fails (1) on a
   malformed pool instead of guessing.
+
+## Without the action: getting ci-setup itself
+
+A job that doesn't use the action, a Makefile or a new machine has no ci-setup to start with. Copy
+[`scripts/get-ci-setup.sh`](scripts/get-ci-setup.sh) into the repository. It needs bash, curl, tar, awk and `sha256sum`
+or `shasum`, and pins like those of any other tool, in the current directory:
+
+```text
+# ci/tools.txt
+ci-setup 0.3.12 -
+
+# ci/tools.sha256: one line for each machine, from the release's .sha256 files
+<sha256>  ci-setup-x86_64-unknown-linux-musl-v0.3.12.tar.gz
+```
+
+```bash
+scripts/get-ci-setup.sh                                  # prints the checked binary's path
+scripts/get-ci-setup.sh tools path tinkworks/repo-rules  # runs it with these arguments
+```
+
+It downloads the release's archive once into `PINNED_DIR` (or `target/tools`) as `ci-setup-<sha256>`, and checks the
+SHA-256 before it unpacks or runs anything. A pin that is missing, malformed or there twice is exit code 1, a download
+that failed after its retries 5, a wrong SHA-256 or an archive that can't be unpacked 11, and a machine without a build
+(Windows, Intel Macs) 2. No option skips the check. As with `tools path`, a binary that is already in that directory under
+its name isn't checked again. A ci-setup that is on the `PATH` isn't used.
 
 ## The sibling tools
 

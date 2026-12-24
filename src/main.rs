@@ -64,7 +64,8 @@ use unpack::Stage;
                   --cache-failure warn, 5, 6 and 7 are a warning and 0; `save` has the same codes (6 nothing to save, 7 what a restore \
                   would refuse, 10 the trim failed), and with it all but 2 are a warning. `recover` exits with its command's status. \
                   `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage. `pin` is 1 on any failure and 2 on bad usage. \
-                  `tools`, `apt`, `services` and `runner` are 1 on an operational failure and 2 on bad usage."
+                  `tools`, `apt`, `services` and `runner` are 1 on an operational failure and 2 on bad usage; `tools path` and \
+                  `tools install` are 5 when a download failed and 11 when an archive's SHA-256 is not the pinned one or it can't be unpacked."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]

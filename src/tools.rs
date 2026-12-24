@@ -213,6 +213,26 @@ fn github_server() -> String {
         .to_owned()
 }
 
+/// Why `ci-setup tools` stopped, with its exit code: a pin, a file or the disk is 1, a download that failed is 5, and
+/// an archive that isn't what its pin promises is 11. Only a 5 is worth a rerun.
+#[derive(Debug)]
+struct Fault {
+    code: u8,
+    why: String,
+}
+
+impl Fault {
+    fn new(kind: Kind, why: String) -> Self {
+        Self { code: kind as u8, why }
+    }
+}
+
+impl From<String> for Fault {
+    fn from(why: String) -> Self {
+        Self { code: 1, why }
+    }
+}
+
 struct Archive {
     name: String,
     file: String,
@@ -245,14 +265,15 @@ fn asset_for_actionlint(version: &str, sums: &[(String, String)]) -> Result<Arch
     Ok(Archive { name: "actionlint".to_owned(), file: archive, url, want })
 }
 
-fn fetch_verified(agent: &Agent, asset: &Archive) -> Result<Vec<u8>, String> {
+fn fetch_verified(agent: &Agent, asset: &Archive) -> Result<Vec<u8>, Fault> {
     if !safe(&asset.url) {
-        return Err(format!("{}: {:?} is not an https release URL", asset.name, asset.url));
+        return Err(format!("{}: {:?} is not an https release URL", asset.name, asset.url).into());
     }
-    let bytes = download(agent, &asset.url).map_err(|why| format!("{}: could not download {}: {why}", asset.name, asset.file))?;
+    let bytes = download(agent, &asset.url)
+        .map_err(|why| Fault::new(Kind::Cache, format!("{}: could not download {}: {why}", asset.name, asset.file)))?;
     let actual = hex(digest(&SHA256, &bytes).as_ref());
     if actual != asset.want {
-        return Err(format!("{}: SHA-256 {actual}, expected {}", asset.file, asset.want));
+        return Err(Fault::new(Kind::Tool, format!("{}: SHA-256 {actual}, expected {}", asset.file, asset.want)));
     }
     Ok(bytes)
 }
@@ -262,20 +283,20 @@ fn executable(path: &Path) -> bool {
 }
 
 /// Downloads, checks and unpacks `asset`, and moves its one binary to `dest`.
-fn install_to(agent: &Agent, asset: &Archive, dest: &Path) -> Result<(), String> {
+fn install_to(agent: &Agent, asset: &Archive, dest: &Path) -> Result<(), Fault> {
     let parent = dest.parent().ok_or_else(|| format!("{}: no parent directory", dest.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let stage = parent.join(format!(".{}-{}", asset.name, std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<(), Fault> {
         let bytes = fetch_verified(agent, asset)?;
-        untar(&bytes, &stage).map_err(|f| f.to_string())?;
+        untar(&bytes, &stage).map_err(|f| Fault::new(f.kind, format!("{}: {f}", asset.file)))?;
         let unpacked = stage.join(&asset.name);
         if !fs::symlink_metadata(&unpacked).is_ok_and(|meta| meta.is_file()) {
-            return Err(format!("{}: the archive has no file {}", asset.name, asset.name));
+            return Err(Fault::new(Kind::Tool, format!("{}: the archive has no file {}", asset.name, asset.name)));
         }
-        fs::rename(&unpacked, dest).map_err(|e| format!("{}: {e}", dest.display()))
+        fs::rename(&unpacked, dest).map_err(|e| format!("{}: {e}", dest.display()).into())
     })();
     let _ = fs::remove_dir_all(&stage);
     result
@@ -339,7 +360,7 @@ fn actionlint_matches(dir: &Path, version: &str) -> bool {
 /// `ci-setup tools`: reads `ci/tools.txt` and `ci/tools.sha256` from the current directory. The
 /// installer-argument commands print their answer for the caller; `path` prints one checked binary's
 /// path, and `install` downloads checked binaries into a directory and adds that directory to
-/// `$GITHUB_PATH` when set. Exit codes: 0 done, 1 a tool or pin failed, 2 bad usage (clap).
+/// `$GITHUB_PATH` when set. Exit codes: 0 done, 2 bad usage (clap), and those of [`Fault`].
 pub(crate) fn run_command(command: &crate::ToolCommand) -> ExitCode {
     match command {
         crate::ToolCommand::Version { tool } => match read_versions().and_then(|pins| Ok(find_pin(&pins, tool)?.version.clone())) {
@@ -375,11 +396,11 @@ pub(crate) fn run_command(command: &crate::ToolCommand) -> ExitCode {
                 print_line(&path.display().to_string());
                 ExitCode::SUCCESS
             }
-            Err(why) => fail(&why),
+            Err(fault) => stop(&fault),
         },
         crate::ToolCommand::Install { dir, tools } => match install_command(dir.as_deref(), tools) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(why) => fail(&why),
+            Err(fault) => stop(&fault),
         },
     }
 }
@@ -412,7 +433,7 @@ fn binstall_list(tools: &[String]) -> Result<String, String> {
     Ok(out.join(" "))
 }
 
-fn tool_path(tool: &str) -> Result<PathBuf, String> {
+fn tool_path(tool: &str) -> Result<PathBuf, Fault> {
     let (owner, name) = tool_spec(tool)?;
     let pins = read_versions()?;
     let pin = find_pin(&pins, &name)?;
@@ -427,7 +448,7 @@ fn tool_path(tool: &str) -> Result<PathBuf, String> {
     Ok(bin)
 }
 
-fn install_command(dir: Option<&Path>, tools: &[String]) -> Result<(), String> {
+fn install_command(dir: Option<&Path>, tools: &[String]) -> Result<(), Fault> {
     let pins = read_versions()?;
     let sums = read_sums()?;
     let dir = install_dir(dir)?;
@@ -460,8 +481,12 @@ fn install_command(dir: Option<&Path>, tools: &[String]) -> Result<(), String> {
 }
 
 fn fail(why: &str) -> ExitCode {
-    say::log(&format!("tools: {why}"));
-    ExitCode::from(1)
+    stop(&why.to_owned().into())
+}
+
+fn stop(fault: &Fault) -> ExitCode {
+    say::log(&format!("tools: {}", fault.why));
+    ExitCode::from(fault.code)
 }
 
 #[expect(clippy::print_stdout, reason = "the tools commands print their answer for the caller, as tools.sh and pinned-binary.sh did")]
