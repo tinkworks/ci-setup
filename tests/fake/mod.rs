@@ -315,6 +315,7 @@ impl Job {
             .env("GITHUB_REPOSITORY", "owner/app")
             .env("GITHUB_SHA", &self.sha)
             .env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ID", "1")
             .env("GITHUB_EVENT_NAME", fs::read_to_string(self.dir.join("event-name")).unwrap_or_default())
             .env("GITHUB_EVENT_PATH", self.dir.join("event.json"))
             .env("GITHUB_REF", "refs/heads/main")
@@ -330,6 +331,11 @@ impl Job {
 
     pub(crate) fn run(&self, args: &[&str]) -> Ran {
         Ran::new(self.command(args).output().expect("run ci-setup"))
+    }
+
+    /// In another run, on the same machine.
+    pub(crate) fn run_as(&self, run_id: &str, args: &[&str]) -> Ran {
+        Ran::new(self.command(args).env("GITHUB_RUN_ID", run_id).output().expect("run ci-setup"))
     }
 
     pub(crate) fn toolchain(&self) -> PathBuf {

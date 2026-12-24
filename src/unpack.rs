@@ -69,20 +69,10 @@ impl Stage {
     /// What was unpacked that goes into a directory called `toolchains`, whichever path above or below it
     /// the job named: `~/.rustup`, `~/.rustup/toolchains` or `~/.rustup/toolchains/1.*`.
     pub(crate) fn toolchains(&self) -> Result<Vec<PathBuf>, Failure> {
-        let list = |dir: &Path| match fs::read_dir(dir) {
-            Ok(entries) => entries.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>().map_err(|e| disk(dir, &e)),
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(Vec::new()),
-            Err(e) => Err(disk(dir, &e)),
-        };
         let mut all = Vec::new();
         for (parent, dir) in &self.dirs {
-            if parent.ends_with("toolchains") {
-                all.extend(list(dir)?);
-                continue;
-            }
             for top in list(dir)? {
-                let below = if top.ends_with("toolchains") { top } else { top.join("toolchains") };
-                all.extend(list(&below)?);
+                all.extend(toolchains_at(parent, &top)?);
             }
         }
         Ok(all)
@@ -202,6 +192,33 @@ impl Stage {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(disk(to, &e)),
             _ => Ok(()),
         }
+    }
+}
+
+fn list(dir: &Path) -> Result<Vec<PathBuf>, Failure> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>().map_err(|e| disk(dir, &e)),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(Vec::new()),
+        Err(e) => Err(disk(dir, &e)),
+    }
+}
+
+/// The toolchains at `top`, which is or will be in `parent`: itself, or what is in a directory called `toolchains`.
+pub(crate) fn toolchains_at(parent: &Path, top: &Path) -> Result<Vec<PathBuf>, Failure> {
+    if parent.ends_with("toolchains") {
+        return Ok(vec![top.to_owned()]);
+    }
+    list(&if top.ends_with("toolchains") { top.to_owned() } else { top.join("toolchains") })
+}
+
+/// Whether there is a toolchain, and each has its compiler. `save` refuses by the same rule as a restore.
+pub(crate) fn have_rustc(toolchains: &[PathBuf]) -> Result<(), String> {
+    if toolchains.is_empty() {
+        return Err("no toolchain is in it".to_owned());
+    }
+    match toolchains.iter().find(|dir| !dir.join("bin/rustc").is_file()) {
+        Some(bad) => Err(format!("{} has no bin/rustc", bad.file_name().unwrap_or_default().display())),
+        None => Ok(()),
     }
 }
 

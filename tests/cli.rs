@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use fake::{CACHE_TOKEN, CacheRow, Job, Network, Ran, TARGET, TOKEN};
 use ring::digest::{SHA256, digest};
@@ -857,7 +858,10 @@ fn leaves_lfs_files_as_pointers() {
 /// A sibling tool's release archive, as its release run makes it: a tar.gz with the binary alone, here a script
 /// that says its name and version.
 fn tool_archive(name: &str, version: &str) -> Vec<u8> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tool-{name}-{version}-{}", std::process::id()));
+    // `cargo test` runs the tests of a file in one process, and two can want the same archive at once.
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let nth = COUNT.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tool-{name}-{version}-{}-{nth}", std::process::id()));
     fs::create_dir_all(&dir).expect("mkdir");
     let file = dir.join(name);
     fs::write(&file, format!("#!/bin/sh\necho {name} {version}\n")).expect("write");
@@ -1385,9 +1389,139 @@ mod save {
         job.event("push", &json!({"repository": {"default_branch": "main"}}));
         job.run(&["save"]).expect(6, &["none of its paths is there"]);
         // A setup step that left both out left nothing to save.
-        job.run(&["--skip", "toolchain", "--skip", "deps"]).expect(0, &[]);
-        job.run(&["save"]).expect(0, &[]);
+        fs::remove_file(job.dir.join("temp/ci-setup-found.json")).expect("remove");
+        job.run(&TOOLS_ONLY).expect(0, &[]);
+        job.run(&["save"]).expect(0, &["toolchain: not saved: no setup step", "deps: not saved: no setup step"]);
         assert_eq!(keys(&job), Vec::<String>::new());
+    }
+
+    /// As for a job that asks for its tools in a step of their own.
+    const TOOLS_ONLY: [&str; 4] = ["--skip", "toolchain", "--skip", "deps"];
+
+    #[test]
+    fn a_later_setup_step_keeps_the_parts_it_skipped() {
+        let job = built("save-two");
+        job.run(&TOOLS_ONLY).expect(0, &[]);
+        job.run(&["save"]).expect(0, &["toolchain: saved", "deps: saved"]);
+        assert_eq!(keys(&job), [DEPS_KEY, TOOLCHAIN_KEY]);
+
+        // One step for each part.
+        let job = built("save-halves");
+        fs::remove_file(job.dir.join("temp/ci-setup-found.json")).expect("remove");
+        job.run(&["--skip", "deps"]).expect(0, &[]);
+        job.run(&["--skip", "toolchain"]).expect(0, &[]);
+        job.run(&["save"]).expect(0, &["toolchain: saved", "deps: saved"]);
+        // And the same request twice, once GitHub's API answers.
+        let job = built("save-same");
+        job.server.lock().expect("lock").api_refuses = Some((500, "X-A: b", ""));
+        job.run(&["--skip", "toolchain", "--cache-failure", "warn"]).expect(0, &["no deps cache"]);
+        job.server.lock().expect("lock").api_refuses = None;
+        job.run(&["--skip", "toolchain"]).expect(0, &[]);
+        job.run(&["save"]).expect(0, &["toolchain: saved", "deps: saved"]);
+    }
+
+    /// The next step also cleans the workspace, and doesn't know the paths of the parts it skips.
+    #[test]
+    fn a_later_setup_step_leaves_the_earlier_ones_paths() {
+        let job = Job::new("save-two-paths");
+        job.event("push", &json!({"repository": {"default_branch": "main"}}));
+        job.run(&["--skip", "toolchain", "--deps-path", "out"]).expect(0, &[]);
+        put(&job.workspace.join("out/built"), b"x");
+        job.run(&TOOLS_ONLY).expect(0, &[]);
+        job.run(&["save"]).expect(0, &["deps: saved"]);
+        // Another job's are leftovers.
+        job.run_as("2", &TOOLS_ONLY).expect(0, &[]);
+        assert!(!job.workspace.join("out").exists());
+    }
+
+    /// What is on disk may then fit neither key, and an entry is never overwritten.
+    #[test]
+    fn setup_steps_that_disagree_save_nothing() {
+        let say = "two setup steps of this job differ in its key, its paths or its commit";
+        for (name, args) in
+            [("key", ["--skip", "toolchain", "--deps-prefix", "other-"]), ("paths", ["--skip", "toolchain", "--deps-path", "target"])]
+        {
+            let job = built(&format!("save-differ-{name}"));
+            job.run(&args).expect(0, &["deps: miss"]);
+            // Once they differ, no later step settles it.
+            job.run(&args).expect(0, &["deps: miss"]);
+            job.run(&TOOLS_ONLY).expect(0, &[]);
+            job.run(&["save"]).expect(2, &["toolchain: saved", "deps: failed", say]);
+            assert_eq!(keys(&job), [TOOLCHAIN_KEY], "{name}");
+            assert!(job.outputs().ends_with("deps=failed\n"));
+            job.run(&["save", "--cache-failure", "warn"]).expect(0, &["::warning title=ci-setup::the deps cache was not saved", say]);
+        }
+
+        // The key is the first commit's, and the code that was built after this step is not.
+        let job = built("save-differ-commit");
+        let sha = job.commit("Cargo.lock", "lock 2");
+        job.run(&[&TOOLS_ONLY[..], &["--sha", &sha]].concat()).expect(0, &[]);
+        job.run(&["save"]).expect(2, &["toolchain: failed", "deps: failed", "a later setup step checked out another commit"]);
+        assert_eq!(keys(&job), Vec::<String>::new());
+
+        // Where all were hits there is nothing to save, so nothing to refuse.
+        let job = Job::new("save-differ-hits");
+        for prefix in ["a-", "b-"] {
+            job.cache(&DEPS_KEY.replace("deps-Linux-X64-test-", prefix), archive(&[Item::File("target/x", b"x")]), Network::Good);
+            job.run(&["--skip", "toolchain", "--deps-prefix", prefix]).expect(0, &["deps: hit"]);
+        }
+        job.event("push", &json!({"repository": {"default_branch": "main"}}));
+        job.run(&["save"]).expect(0, &["deps: not saved: it was a hit"]);
+    }
+
+    /// The runner empties `RUNNER_TEMP` before a job. Where it couldn't, the file names another job's keys.
+    #[test]
+    fn another_jobs_file_is_never_used() {
+        let job = built("save-stale");
+        job.run_as("2", &["save"]).expect(2, &["another job left it", "an earlier step of this job has to be tinkworks/ci-setup"]);
+        job.run_as("2", &TOOLS_ONLY).expect(0, &[]);
+        job.run_as("2", &["save"]).expect(0, &["toolchain: not saved: no setup step", "deps: not saved: no setup step"]);
+        assert_eq!(keys(&job), Vec::<String>::new());
+        job.run_as("3", &["--skip", "toolchain", "--deps-prefix", "third-"]).expect(0, &[]);
+        job.run_as("3", &["save"]).expect(0, &["deps: saved: third-", "toolchain: not saved: no setup step"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_saves_nothing() {
+        let job = built("save-malformed");
+        let file = job.dir.join("temp/ci-setup-found.json");
+        let good = fs::read_to_string(&file).expect("read");
+        for text in ["", "{", "[]", "{}", &good.replace("miss", "maybe"), &good.replace("\"key\"", "\"kex\"")] {
+            fs::write(&file, text).expect("write");
+            job.run(&["save"]).expect(2, &["ci-setup-found.json: "]);
+            // A later step can't tell what was lost, and doesn't guess.
+            for args in [&TOOLS_ONLY[..], &[]] {
+                fs::write(&file, text).expect("write");
+                job.run(args).expect(0, &["ready"]);
+                job.run(&["save"]).expect(2, &["toolchain: failed", "deps: failed", "what an earlier setup step left can't be read"]);
+            }
+        }
+        assert_eq!(keys(&job), Vec::<String>::new());
+    }
+
+    /// `~` in the paths would be another directory than the one the setup step looked at.
+    #[test]
+    fn another_home_saves_nothing() {
+        let job = built("save-home");
+        let ran = Ran::new(job.command(&["save"]).env("HOME", job.dir.join("other")).output().expect("run ci-setup"));
+        ran.expect(2, &["toolchain: failed", "deps: failed", "HOME"]);
+        assert_eq!(keys(&job), Vec::<String>::new());
+    }
+
+    #[test]
+    fn never_saves_a_toolchain_without_its_compiler() {
+        let job = built("save-no-rustc");
+        fs::remove_file(job.toolchain().join("1.99.1-x/bin/rustc")).expect("remove");
+        job.run(&["save"]).expect(6, &["deps: saved", "toolchain: failed", "1.99.1-x has no bin/rustc", "every restore would refuse"]);
+        assert_eq!(keys(&job), [DEPS_KEY], "the key is not taken");
+        // By whichever path the job names it, as in a restore.
+        for path in ["~/.rustup", "~/.rustup/toolchains", "~/.rustup/toolchains/1.99.1-x"] {
+            fs::remove_file(job.dir.join("temp/ci-setup-found.json")).expect("remove");
+            job.run(&["--skip", "deps", "--toolchain-path", path]).expect(0, &[]);
+            job.run(&["save"]).expect(6, &["1.99.1-x has no bin/rustc"]);
+        }
+        put(&job.toolchain().join("1.99.1-x/bin/rustc"), b"rustc");
+        job.run(&["save"]).expect(0, &["toolchain: saved"]);
     }
 
     #[test]

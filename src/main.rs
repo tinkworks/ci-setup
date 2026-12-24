@@ -760,10 +760,10 @@ fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
 }
 
 /// What stays in a workspace that is used again: the target directory, and what caches fill, also those left out of
-/// this run.
+/// this run, and those that an earlier setup step of this job asked for under other paths.
 fn kept(cli: &Cli, runner: &Runner) -> Vec<String> {
-    let target = var("CARGO_TARGET_DIR").ok();
-    let lines = ["target"].into_iter().chain(target.as_deref());
+    let (target, earlier) = (var("CARGO_TARGET_DIR").ok(), save::earlier_paths());
+    let lines = ["target"].into_iter().chain(target.as_deref()).chain(earlier.iter().flat_map(|paths| plan::path_lines(paths)));
     let lines: Vec<_> = lines.chain(plan::path_lines(&cli.toolchain_path)).chain(plan::path_lines(&cli.deps_path)).collect();
     place::kept(&lines, &runner.home, &runner.workspace)
 }
@@ -836,13 +836,14 @@ fn ready(
                 result = result.and(report("toolchain", start, install(runner)));
             }
             let key = lookup.map_or_default(|l| l.key);
-            let left = Left { part: want.part.name(), word, key, paths: plan::path_lines(want.path).join("\n") };
+            let (paths, home) = (plan::path_lines(want.path).join("\n"), runner.home.display().to_string());
+            let left = Left { part: want.part.name(), word, key, paths, home, sha: code.sha.to_owned() };
             if let Err(f) = set_outputs(&left) {
                 result = result.and(report("outputs", start, Err(f)));
             }
             found.push(left);
         }
-        if let Err(f) = save::leave(&found) {
+        if let Err(f) = save::leave(found, code.sha) {
             result = result.and(report("outputs", start, Err(f)));
         }
         // A tool's failure is never only a warning.
@@ -962,14 +963,8 @@ fn unpack(runner: &Runner, want: &Want<'_>, agent: &Agent, found: &Found) -> Res
     })?;
     if want.part == Part::Toolchain {
         // An entry can be saved from a job whose rustup had failed.
-        let toolchains = stage.toolchains()?;
-        let damaged = |what| Err(Failure::new(Kind::Damaged, format!("unpacking {}: {what}", found.key)));
-        if toolchains.is_empty() {
-            return damaged("no toolchain is in it".to_owned());
-        }
-        if let Some(bad) = toolchains.iter().find(|dir| !dir.join("bin/rustc").is_file()) {
-            return damaged(format!("{} has no bin/rustc", bad.file_name().unwrap_or_default().display()));
-        }
+        let damaged = |what| Failure::new(Kind::Damaged, format!("unpacking {}: {what}", found.key));
+        unpack::have_rustc(&stage.toolchains()?).map_err(damaged)?;
     }
     // Again: the commit that was checked out meanwhile can have brought a symlink to .git.
     clear_of_git(runner, want).map_err(|why| Failure::new(Kind::Outside, why))?;
@@ -1004,7 +999,7 @@ fn add_to_path(dir: &Path) -> Result<((), String), Failure> {
 
 /// Gives later steps what `actions/cache/save` needs to fill a miss. Without a lookup there is no key.
 fn set_outputs(found: &Left) -> Result<(), Failure> {
-    let Left { part, word, key, paths } = found;
+    let Left { part, word, key, paths, .. } = found;
     append_output(&format!("{part}={word}\n{part}-key={key}\n{part}-path<<END-OF-PATHS\n{paths}\nEND-OF-PATHS\n"))
 }
 

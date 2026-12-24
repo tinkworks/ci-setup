@@ -42,7 +42,7 @@ pub(crate) fn pack(places: &Places, workspace: &Path, to: &File) -> Result<(), F
 }
 
 /// The names in a directory, in order. None in one that isn't there.
-fn names(dir: &Path) -> Result<Vec<std::ffi::OsString>, String> {
+pub(crate) fn names(dir: &Path) -> Result<Vec<std::ffi::OsString>, String> {
     let read = || fs::read_dir(dir)?.map(|child| Ok(child?.file_name())).collect::<io::Result<Vec<_>>>();
     match read() {
         Ok(mut names) => {
