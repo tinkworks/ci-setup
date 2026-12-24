@@ -11,6 +11,10 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/download.rs`: one file as a stream, in parallel ranges, with retries.
 - `src/unpack.rs`: tar.zst into a staging directory beside its place, then a rename. Nothing is visible under its
   real name before the last byte is checked.
+- `src/save.rs`: `ci-setup save`: which runs save, what the setup step left in `RUNNER_TEMP`, and both parts side by
+  side. Never for a stranger's code: what it saves runs in later jobs.
+- `src/pack.rs`: a tar.zst as `actions/cache` writes it, and the refusal of what `src/unpack.rs` would refuse.
+- `src/upload.rs`: one file to the cache's storage, in parallel blocks. Its URL is a credential too.
 - `src/github.rs`: a file and the list of files at a commit, and a cache entry's signed URL. That URL is a credential:
   never print it.
 - `src/code.rs`: git. The token is only in git's environment. It cleans a workspace that is used again before any cache is
@@ -46,7 +50,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/failure.rs`: the exit codes.
 - `src/say.rs`: all that is printed. It breaks the commands the runner would obey, so nothing prints past it.
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.
-- `action.yml`, `index.js`, `binary.json`, `tools.json`: the action, its launcher, the release it pins, and the
+- `action.yml`, `save/`, `index.js`, `binary.json`, `tools.json`: the action, its sub-action, their launcher, the release it pins, and the
   sibling tools' versions and SHA-256s that this release names.
 - `tests/cli.rs`, `tests/fake/`: the built binary, the action and `scripts/tool-pins.py` against a fake GitHub on this
   machine. Needs git, node and python3.

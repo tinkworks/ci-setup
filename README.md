@@ -19,27 +19,13 @@ archives from the same machine: no network. Keys shortened here.)
 
 ## Use
 
-It takes the place of `actions/checkout`, the toolchain's install or cache, and the restoring half of the dependency
-cache. Saving stays with `actions/cache/save`, in the job that should save:
+It takes the place of `actions/checkout`, the toolchain's install or cache, and the dependency cache. The first step
+restores, and the last one [saves](#saving) what it missed:
 
 ```yaml
 - uses: tinkworks/ci-setup@<commit> # the commit that the tag v1.2.3 points to
-  id: setup
 - run: cargo test --locked
-
-- if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
-  uses: actions/cache/save@v6
-  with:
-    path: ${{ steps.setup.outputs.toolchain-path }}
-    key: ${{ steps.setup.outputs.toolchain-key }}
-# What tests left behind. One symlink there that leads out of `target` gets the whole entry refused.
-- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-  run: rm -rf target/tmp
-- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-  uses: actions/cache/save@v6
-  with:
-    path: ${{ steps.setup.outputs.deps-path }}
-    key: ${{ steps.setup.outputs.deps-key }}
+- uses: tinkworks/ci-setup/save@<commit> # the same commit
 ```
 
 It has to run as an action: GitHub gives the cache service's address and token only to actions. The action is one
@@ -82,6 +68,51 @@ An entry is found only under the paths it was saved with, letter for letter. The
 `hashFiles('rust-toolchain.toml')` gives, so an entry that `actions/cache` saved under
 `toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}` for `~/.rustup/toolchains/1.*`
 has the key and version the defaults ask for.
+
+## Saving
+
+`tinkworks/ci-setup/save`, as the job's last step, saves the toolchain and the dependencies at the same time, each unless
+it was a hit. It needs no inputs: the setup step leaves what it found, the keys and the paths in a file under
+`RUNNER_TEMP`. Pin both to the same commit. It is in the first release after 0.3.12: until `binary.json` pins that one, a
+commit of `main` has the sub-action but runs a binary without `save`, and the step fails with exit code 2.
+
+```yaml
+- uses: tinkworks/ci-setup/save@<commit>
+```
+
+| Input | Default | |
+| --- | --- | --- |
+| `on` | `default-branch` | Which runs save: a push to the default branch, or `always`. |
+| `toolchain` | `true` | `false` leaves the toolchain unsaved, for a job that added a component to it. |
+| `trim` | `false` | `true` runs [`workspace-cache trim`](#the-workspace-members-cache) before the dependencies are saved. |
+| `cache-failure` | `warn` | What a cache that could not be saved does: `warn` and go on, or `fail` the step. |
+
+Outputs: `toolchain` and `deps`, each `saved`, `exists` (there is such an entry, or another job is saving it), `skipped` or
+`failed`, and empty when the setup step left it out.
+
+- A failed job saves nothing, as the step doesn't run then.
+- A run for a fork's pull request never saves, also with `on: always`. That holds for `pull_request_target`, for
+  `workflow_run` after a fork's run, and for a comment on any pull request, as the event doesn't say whose it is.
+- `tmp` in a cargo target directory (one with a `.rustc_info.json`) is left out of the entry, not deleted: only tests
+  write there. Any other symlink that leads out of the entry's paths, or anything that is no file, directory or symlink,
+  gets the entry refused here, by name, before anything is sent: every restore would refuse it, and an entry is never
+  overwritten.
+- After an entry was refused, `save` fills the key that replaces it: the setup step's `-again`.
+- The archive is written under `RUNNER_TEMP` first, so the disk needs room for it.
+- The entries are `actions/cache`'s: the same version, names and compression, so `actions/cache/restore` finds them.
+
+To save with `actions/cache/save` instead, give the setup step an `id` and use its outputs:
+
+```yaml
+# What tests left behind. One symlink there that leads out of `target` gets the whole entry refused.
+- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+  run: rm -rf target/tmp
+- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+  uses: actions/cache/save@v6
+  with:
+    path: ${{ steps.setup.outputs.deps-path }}
+    key: ${{ steps.setup.outputs.deps-key }}
+```
 
 ## What the dependencies' key covers
 

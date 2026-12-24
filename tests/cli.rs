@@ -1217,6 +1217,201 @@ fn asks_for_what_actions_cache_saved() {
     );
 }
 
+mod save {
+    use super::*;
+
+    /// What cargo and rustup leave behind, in a job that found no cache.
+    fn built(name: &str) -> Job {
+        let job = Job::new(name);
+        job.run(&[]).expect(0, &["toolchain: miss", "deps: miss"]);
+        job.event("push", &json!({"repository": {"default_branch": "main"}}));
+        for (file, text) in [
+            (job.toolchain().join("1.99.1-x/bin/rustc"), "rustc"),
+            (job.toolchain().join("stable-x/bin/rustc"), "another"),
+            (job.home.join(".cargo/registry/index/x"), "index"),
+            (job.workspace.join("target/.rustc_info.json"), "{}"),
+            (job.workspace.join("target/debug/deps/app-0123456789abcdef"), "app"),
+        ] {
+            put(&file, text.as_bytes());
+        }
+        let deps = job.workspace.join("target/debug");
+        fs::hard_link(deps.join("deps/app-0123456789abcdef"), deps.join("app")).expect("link");
+        symlink("deps/app-0123456789abcdef", deps.join("newest")).expect("link");
+        // What tests leave behind.
+        fs::create_dir_all(job.workspace.join("target/tmp")).expect("mkdir");
+        symlink("/etc", job.workspace.join("target/tmp/out")).expect("link");
+        job
+    }
+
+    fn put(file: &Path, bytes: &[u8]) {
+        fs::create_dir_all(file.parent().expect("a directory")).and_then(|()| fs::write(file, bytes)).expect("write");
+    }
+
+    /// The keys that were asked for, saved or not.
+    fn keys(job: &Job) -> Vec<String> {
+        let server = job.server.lock().expect("lock");
+        let mut keys: Vec<_> = server.uploads.iter().map(|u| u.ask["key"].as_str().expect("text").to_owned()).collect();
+        keys.sort();
+        keys
+    }
+
+    /// The next job, on a machine of its own.
+    fn wipe(job: &Job) {
+        fs::remove_dir_all(&job.home).and_then(|()| fs::create_dir_all(&job.home)).expect("wipe");
+        let _ = fs::remove_file(job.dir.join("output"));
+    }
+
+    #[test]
+    fn what_it_saves_the_next_job_restores() {
+        let job = built("save");
+        let deps = job.workspace.join("target/debug/deps/app-0123456789abcdef");
+        // More than one block, a name longer than a tar header has room for, a mode and a fraction of a second.
+        let (big, long) = (noise((16 << 20) + 5), format!("target/debug/{}/{}", "d".repeat(120), "f".repeat(200)));
+        put(&job.workspace.join("target/big"), &big);
+        put(&job.workspace.join(&long), b"long");
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        fs::File::options().write(true).open(&deps).and_then(|f| f.set_modified(time)).expect("time");
+        job.server.lock().expect("lock").uploads_fail_once = true;
+
+        let _ = fs::remove_file(job.dir.join("output"));
+        job.run(&["save"]).expect(0, &[&format!("toolchain: saved: {TOOLCHAIN_KEY}, 1 MB"), &format!("deps: saved: {DEPS_KEY}, 17 MB")]);
+        let mut outputs: Vec<_> = job.outputs().lines().map(ToOwned::to_owned).collect();
+        outputs.sort();
+        assert_eq!(outputs, ["deps=saved", "toolchain=saved"]);
+        assert_eq!(keys(&job), [DEPS_KEY, TOOLCHAIN_KEY]);
+        let left: Vec<_> = fs::read_dir(job.dir.join("temp")).expect("read").map(|e| e.expect("entry").file_name()).collect();
+        assert_eq!(left, ["ci-setup-found.json"], "no archive is left");
+
+        wipe(&job);
+        job.run(&[]).expect(0, &["toolchain: hit", "deps: hit"]);
+        assert!(job.toolchain().join("1.99.1-x/bin/rustc").is_file() && !job.toolchain().join("stable-x").exists());
+        same(&job.home.join(".cargo/registry/index/x"), b"index");
+        same(&job.workspace.join("target/big"), &big);
+        same(&job.workspace.join(&long), b"long");
+        let meta = fs::metadata(&deps).expect("deps");
+        assert_eq!((meta.modified().expect("time"), meta.mode() & 0o777), (time, 0o755));
+        let app = fs::metadata(job.workspace.join("target/debug/app")).expect("app");
+        assert_eq!((app.ino(), app.len()), (meta.ino(), 3), "still one file with two names");
+        same(&job.workspace.join("target/debug/newest"), b"app");
+        assert!(!job.workspace.join("target/tmp").exists(), "what tests leave is not saved");
+
+        // Now both are there, and nothing is sent.
+        job.run(&["save"]).expect(0, &["toolchain: not saved: it was a hit", "deps: not saved: it was a hit"]);
+        assert_eq!(keys(&job).len(), 2);
+    }
+
+    /// GNU or BSD tar has to read it too: `actions/cache/restore` finds the entry under the same key.
+    #[test]
+    fn tar_reads_what_it_saves() {
+        let job = built("save-tar");
+        job.run(&["save", "--toolchain", "false"]).expect(0, &["toolchain: not saved: the job says not to"]);
+        let archive = job.server.lock().expect("lock").entries[0].archive.clone();
+        let plain = job.dir.join("plain.tar");
+        fs::write(&plain, zstd::decode_all(&archive[..]).expect("zstd")).expect("write");
+        let out = Command::new("tar").args(["-P", "-tf"]).arg(&plain).output().expect("run tar");
+        let names = String::from_utf8(out.stdout).expect("UTF-8");
+        for name in ["../../../.cargo/registry/index/x", "target/debug/app", "target/debug/newest"] {
+            assert!(names.lines().any(|l| l == name), "{name} is not in:\n{names}");
+        }
+    }
+
+    #[test]
+    fn only_a_push_to_the_default_branch_saves_unless_told() {
+        let job = built("save-when");
+        let run = |event: &str, payload: serde_json::Value, args: &[&str]| {
+            job.event(event, &payload);
+            let _ = fs::remove_file(job.dir.join("output"));
+            job.run(&[&["save"], args].concat())
+        };
+        let from = |repo: &str| json!({"pull_request": {"head": {"repo": {"full_name": repo}}}});
+        run("pull_request", from("owner/app"), &[]).expect(0, &["nothing is saved: this run is for pull_request"]);
+        assert_eq!(job.outputs(), "toolchain=skipped\ndeps=skipped\n");
+        run("push", json!({"repository": {"default_branch": "trunk"}}), &[]).expect(0, &["not for a push to trunk"]);
+        run("push", json!({}), &[]).expect(2, &["default branch"]);
+        run("pull_request_target", from("stranger/app"), &["--on", "always"]).expect(0, &["nothing is saved", "a fork's pull request"]);
+        assert_eq!(keys(&job), Vec::<String>::new());
+        run("pull_request", from("owner/app"), &["--on", "always"]).expect(0, &["toolchain: saved", "deps: saved"]);
+    }
+
+    #[test]
+    fn never_sends_what_a_restore_would_refuse() {
+        let job = built("save-refused");
+        symlink("/etc", job.workspace.join("target/debug/etc")).expect("link");
+        let ran = job.run(&["save"]);
+        ran.expect(7, &["toolchain: saved", "target/debug/etc leads to /etc", "Delete it before this step"]);
+        assert_eq!(keys(&job), [TOOLCHAIN_KEY], "the key is not taken");
+        assert!(job.outputs().ends_with("deps=failed\n"));
+        job.run(&["save", "--cache-failure", "warn"]).expect(0, &["::warning title=ci-setup::the deps cache was not saved: packing"]);
+    }
+
+    #[test]
+    fn an_entry_that_is_there_or_a_service_that_says_no_is_told_apart() {
+        let job = built("save-taken");
+        job.server.lock().expect("lock").all_taken = true;
+        job.run(&["save"]).expect(0, &["is there already, or another job is saving it"]);
+        assert!(job.outputs().ends_with("deps=exists\n"));
+        job.server.lock().expect("lock").all_taken = false;
+        job.server.lock().expect("lock").says_no = Some("the quota is used up");
+        job.run(&["save"]).expect(5, &["the cache service said no: the quota is used up"]);
+        job.server.lock().expect("lock").service_down = true;
+        job.run(&["save"]).expect(5, &["looking up", "the server answered 500"]);
+        job.server.lock().expect("lock").service_down = false;
+        // Saved meanwhile by another job.
+        job.cache(TOOLCHAIN_KEY, toolchain(), Network::Good);
+        job.cache(DEPS_KEY, toolchain(), Network::Good);
+        job.run(&["save"]).expect(0, &[&format!("not saved: {TOOLCHAIN_KEY} is there already")]);
+        assert_eq!(keys(&job), Vec::<String>::new());
+    }
+
+    /// The setup step names another key for what replaces a refused entry.
+    #[test]
+    fn replaces_a_refused_entry() {
+        let job = Job::new("save-again");
+        job.cache(DEPS_KEY, archive(&[Item::Symlink("target/x", "/etc")]), Network::Good);
+        job.run(&["--skip", "toolchain", "--cache-failure", "warn"]).expect(0, &["no deps cache"]);
+        put(&job.workspace.join("target/good"), b"x");
+        job.event("push", &json!({"repository": {"default_branch": "main"}}));
+        job.run(&["save"]).expect(0, &[&format!("deps: saved: {DEPS_KEY}-again")]);
+    }
+
+    #[test]
+    fn nothing_to_go_by_is_an_error() {
+        let job = Job::new("save-alone");
+        job.run(&["save"]).expect(2, &["an earlier step of this job has to be tinkworks/ci-setup"]);
+        job.run(&["--tools-file", "x", "--tool", "x", "save"]).expect(2, &["--tool does not go with save"]);
+        // The job used none of the paths.
+        job.run(&["--skip", "toolchain"]).expect(0, &[]);
+        job.event("push", &json!({"repository": {"default_branch": "main"}}));
+        job.run(&["save"]).expect(6, &["none of its paths is there"]);
+        // A setup step that left both out left nothing to save.
+        job.run(&["--skip", "toolchain", "--skip", "deps"]).expect(0, &[]);
+        job.run(&["save"]).expect(0, &[]);
+        assert_eq!(keys(&job), Vec::<String>::new());
+    }
+
+    #[test]
+    fn trims_the_target_directory_first_when_asked() {
+        let job = built("save-trim");
+        job.program("cargo", "exit 1");
+        job.run(&["save", "--trim", "true"]).expect(10, &["toolchain: saved", "trimming the target directory"]);
+        assert_eq!(keys(&job), [TOOLCHAIN_KEY]);
+        job.program("cargo", "test -z \"$ACTIONS_RUNTIME_TOKEN\" && echo '{\"packages\":[]}'");
+        put(&job.workspace.join("target/doc/index.html"), b"doc");
+        job.run(&["save", "--trim", "true"]).expect(0, &["deps: saved"]);
+        assert!(!job.workspace.join("target/doc").exists());
+    }
+
+    #[test]
+    fn the_sub_action_runs_the_pinned_binary() {
+        let job = built("save-action");
+        let main = json!({"repository": {"default_branch": "main"}});
+        job.save_action("push", &main, &[("toolchain", "no")]).expect(2, &["::error title=ci-setup save::exit code 2"]);
+        let inputs = [("on", "default-branch"), ("toolchain", "false"), ("trim", "false"), ("cache-failure", "warn")];
+        job.save_action("push", &main, &inputs).expect(0, &["toolchain: not saved", "deps: saved"]);
+    }
+}
+
 /// A scratch directory under `CARGO_TARGET_TMPDIR` that removes itself on drop, on a panic too.
 struct Scratch(std::path::PathBuf);
 
