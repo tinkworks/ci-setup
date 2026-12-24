@@ -6,8 +6,8 @@ branding:
 inputs:
   on:
     description: >-
-      Which runs save. `default-branch` is a push to the default branch; `always` is every run but one for a fork's pull
-      request.
+      Which runs save. `default-branch` is a push to the default branch; `always` is every run but those known to
+      be for a fork's pull request: the README names them.
     default: default-branch
   toolchain:
     description: "`false` leaves the toolchain unsaved, for a job that added a component to it."

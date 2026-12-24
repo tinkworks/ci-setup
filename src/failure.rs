@@ -7,7 +7,7 @@ use std::fmt;
 pub(crate) enum Kind {
     /// `prune --caches` holds more than --budget allows.
     Budget = 1,
-    /// A bad option, or a variable GitHub sets is missing. clap uses 2 too.
+    /// A bad option, or a variable GitHub sets is missing. clap uses 2 too. In `save`: no key surely fits what is there.
     Usage = 2,
     /// git could not fetch or check out the commit, or `base` found no commit to compare with.
     Code = 3,
@@ -15,7 +15,7 @@ pub(crate) enum Kind {
     KeyFile = 4,
     /// GitHub's API, the cache service or a download failed. Not a miss: a miss is an answer.
     Cache = 5,
-    /// An archive is cut short, corrupt or not what its key promises. In `save`: there is nothing to put in it.
+    /// An archive is cut short, corrupt or not what its key promises. In `save`: there is nothing to put in it, or no rustc.
     Damaged = 6,
     /// An archive names a path outside the places it may write.
     Outside = 7,

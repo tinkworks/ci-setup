@@ -88,15 +88,22 @@ commit of `main` has the sub-action but runs a binary without `save`, and the st
 | `cache-failure` | `warn` | What a cache that could not be saved does: `warn` and go on, or `fail` the step. |
 
 Outputs: `toolchain` and `deps`, each `saved`, `exists` (there is such an entry, or another job is saving it), `skipped` or
-`failed`, and empty when the setup step left it out.
+`failed`, and empty when every setup step left it out. The log says why a part was not saved.
 
 - A failed job saves nothing, as the step doesn't run then.
-- A run for a fork's pull request never saves, also with `on: always`. That holds for `pull_request_target`, for
-  `workflow_run` after a fork's run, and for a comment on any pull request, as the event doesn't say whose it is.
+- With `on: always`, these runs still save nothing: `pull_request` and `pull_request_target` for a fork's pull request,
+  `workflow_run` after a fork's run, and a comment on any pull request, as the event doesn't say whose it is. No other
+  event is looked at. A workflow that checks out a stranger's commit in one, such as `repository_dispatch`,
+  `workflow_dispatch`, `check_suite` or `check_run`, does save: don't use `on: always` there.
 - `tmp` in a cargo target directory (one with a `.rustc_info.json`) is left out of the entry, not deleted: only tests
   write there. Any other symlink that leads out of the entry's paths, or anything that is no file, directory or symlink,
   gets the entry refused here, by name, before anything is sent: every restore would refuse it, and an entry is never
   overwritten.
+- A toolchain without `bin/rustc`, as a failed rustup leaves it, is refused here too, by name.
+- With several setup steps in one job, each keeps what the earlier ones found for the parts it skips. When two ask for the
+  same part with another key, other paths or another commit, or a later one checks out another commit, nothing says which
+  key fits what is on disk: unless there were only hits, that part is `failed` and not saved, and the log says why. Then
+  save it with `actions/cache/save`, as below.
 - After an entry was refused, `save` fills the key that replaces it: the setup step's `-again`.
 - The archive is written under `RUNNER_TEMP` first, so the disk needs room for it.
 - The entries are `actions/cache`'s: the same version, names and compression, so `actions/cache/restore` finds them.
@@ -465,11 +472,11 @@ arguments, so a later step that pushes needs its own.
 | --- | --- |
 | 0 | Ready. A miss is named. |
 | 1 | The action could not get the pinned binary |
-| 2 | Bad usage, or a variable GitHub sets is missing |
+| 2 | Bad usage, or a variable GitHub sets is missing. In `save`: the setup steps left no key that surely fits |
 | 3 | git could not fetch or check out the commit, or `base` found no commit to compare with |
 | 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, the token can't read it, or a `rust-toolchain` differs from `rust-toolchain.toml` |
 | 5 | GitHub's API, the cache service or a download failed, after three tries |
-| 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be |
+| 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be. In `save`: there is nothing to put in it, or no `rustc` |
 | 7 | An archive names a path outside its own |
 | 8 | The toolchain was not in the cache, and rustup could not install it |
 | 9 | A disk error |

@@ -17,11 +17,11 @@ use crate::failure::{Failure, Kind};
 use crate::github::Cache;
 use crate::place::Places;
 use crate::plan::{self, Lookup};
-use crate::{CacheFailure, append_output, gitdir, join, pack, report, say, upload, usage, var, workspace};
+use crate::{CacheFailure, append_output, gitdir, join, pack, report, say, unpack, upload, usage, var, workspace};
 
 #[derive(Args)]
 pub(crate) struct Save {
-    /// Which runs save: a push to the default branch, or every one but a fork's pull request.
+    /// Which runs save: a push to the default branch, or every one but those known to be for a fork's pull request.
     #[arg(long, value_name = "WHEN", default_value = "default-branch")]
     on: When,
     /// Whether to save the toolchain: `false` in a job that added a component to it.
@@ -51,42 +51,145 @@ pub(crate) struct Found {
     pub(crate) key: String,
     /// The paths as they were typed: the entry's version is made of them.
     pub(crate) paths: String,
+    /// What `~` in them stands for.
+    pub(crate) home: String,
+    /// The commit that the key is made of.
+    pub(crate) sha: String,
 }
+
+/// What the job's setup steps say of one part.
+enum Said {
+    Found(Found),
+    /// Nothing says which key fits what is on disk, and why. That stays so for the rest of the job.
+    Unclear(&'static str, String),
+}
+
+const PARTS: [&str; 2] = ["toolchain", "deps"];
 
 /// Emptied by the runner before each job.
 fn state_file(temp: &str) -> PathBuf {
     Path::new(temp).join("ci-setup-found.json")
 }
 
-/// Leaves what was found for `save`. Also when that is nothing: then there is nothing to save, and that is known.
-pub(crate) fn leave(all: &[Found]) -> Result<(), Failure> {
+/// Which job this is. The file of another one can still be there where the runner could not empty its directory.
+/// `RUNNER_TRACKING_ID` is the runner's own for each job, and the only one that tells two jobs of a matrix apart.
+fn this_job() -> Value {
+    let names = ["GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "RUNNER_TRACKING_ID"];
+    names.into_iter().map(|name| var(name).unwrap_or_default()).collect()
+}
+
+/// Leaves what was found for `save`, with what earlier setup steps of this job left of the parts that this one skipped.
+/// Also when that is nothing: then there is nothing to save, and that is known. `sha` is the commit checked out now.
+pub(crate) fn leave(mut all: Vec<Found>, sha: &str) -> Result<(), Failure> {
     let Ok(temp) = var("RUNNER_TEMP") else { return Ok(()) };
     let file = state_file(&temp);
-    let parts = all.iter().map(|f| (f.part.to_owned(), json!({"found": f.word, "key": f.key, "path": f.paths})));
-    let text = Value::Object(parts.collect::<Map<_, _>>()).to_string();
-    let written = fs::create_dir_all(&temp).and_then(|()| fs::write(&file, text));
+    let mut parts = match earlier(&file) {
+        Ok(Earlier::Parts(parts)) => parts,
+        Ok(Earlier::Nothing | Earlier::OtherJob) => Vec::new(),
+        Err(why) => PARTS.map(|part| Said::Unclear(part, format!("what an earlier setup step left can't be read: {why}"))).into(),
+    };
+    let mut state = Map::new();
+    state.insert("job".to_owned(), this_job());
+    for part in PARTS {
+        let before = parts.iter().position(|said| said.part() == part).map(|at| parts.swap_remove(at));
+        let now = all.iter().position(|found| found.part == part).map(|at| all.swap_remove(at));
+        let said = match (before, now) {
+            (Some(before), now) => before.then(now, sha),
+            (None, Some(now)) => Said::Found(now),
+            (None, None) => continue,
+        };
+        state.insert(part.to_owned(), said.to_json());
+    }
+    let written = fs::create_dir_all(&temp).and_then(|()| fs::write(&file, Value::Object(state).to_string()));
     written.map_err(|e| Failure::new(Kind::Disk, format!("{}: {e}", file.display())))
 }
 
-fn left() -> Result<Vec<Found>, Failure> {
-    let file = state_file(&var("RUNNER_TEMP")?);
-    let bad = |why: String| usage(format_args!("{}: {why}", file.display()));
-    let text = fs::read_to_string(&file).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => {
-            usage("nothing says what to save: an earlier step of this job has to be tinkworks/ci-setup, of the same release as this one")
+/// The paths that earlier setup steps of this job asked for: a later one cleans the workspace, and must leave them.
+pub(crate) fn earlier_paths() -> Vec<String> {
+    let Ok(Earlier::Parts(parts)) = var("RUNNER_TEMP").map_err(|f| f.to_string()).and_then(|temp| earlier(&state_file(&temp))) else {
+        return Vec::new();
+    };
+    let paths = |said| if let Said::Found(found) = said { found.paths } else { String::new() };
+    parts.into_iter().map(paths).collect()
+}
+
+impl Said {
+    fn part(&self) -> &'static str {
+        match self {
+            Self::Found(found) => found.part,
+            Self::Unclear(part, _) => part,
         }
-        _ => bad(e.to_string()),
-    })?;
-    let all: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
-    let mut parts = Vec::new();
-    for part in ["toolchain", "deps"] {
-        let Some(one) = all.get(part) else { continue };
-        let text = |name: &str| one.get(name).and_then(Value::as_str).ok_or_else(|| bad(format!("no {name} for {part}")));
-        let word = ["hit", "partial", "miss", "failed"].into_iter().find(|word| text("found").is_ok_and(|found| found == *word));
-        let word = word.ok_or_else(|| bad(format!("it doesn't say how {part} went")))?;
-        parts.push(Found { part, word, key: text("key")?.to_owned(), paths: text("path")?.to_owned() });
     }
-    Ok(parts)
+
+    /// What holds after one more setup step, which found `now`, or skipped the part, and checked out `sha`.
+    fn then(self, now: Option<Found>, sha: &str) -> Self {
+        let Self::Found(before) = self else { return self };
+        let Some(now) = now else {
+            // The key says what was built only while that commit is the one in the workspace.
+            if before.word == "hit" || before.sha == sha {
+                return Self::Found(before);
+            }
+            let why = format!("its key {:?} is for {}, and a later setup step checked out another commit, {sha}", before.key, before.sha);
+            return Self::Unclear(before.part, why);
+        };
+        let same_place = before.paths == now.paths && before.home == now.home;
+        // Without a key, the commit is what tells.
+        let same_key = if before.key.is_empty() || now.key.is_empty() { before.sha == now.sha } else { before.key == now.key };
+        if (same_place && same_key) || (before.word == "hit" && now.word == "hit") {
+            return Self::Found(now);
+        }
+        let differ = "two setup steps of this job differ in its key, its paths or its commit, and what is there may fit neither";
+        Self::Unclear(now.part, format!("{differ}: {:?} and then {:?}", before.key, now.key))
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Found(f) => json!({"found": f.word, "key": f.key, "path": f.paths, "home": f.home, "sha": f.sha}),
+            Self::Unclear(_, why) => json!({"unclear": why}),
+        }
+    }
+
+    fn from_json(part: &'static str, one: &Value) -> Result<Self, String> {
+        let text = |name: &str| one.get(name).and_then(Value::as_str).map(ToOwned::to_owned).ok_or_else(|| format!("no {name} for {part}"));
+        if let Ok(why) = text("unclear") {
+            return Ok(Self::Unclear(part, why));
+        }
+        let found = text("found")?;
+        let word = ["hit", "partial", "miss", "failed"].into_iter().find(|word| found == *word);
+        let word = word.ok_or_else(|| format!("it doesn't say how {part} went"))?;
+        Ok(Self::Found(Found { part, word, key: text("key")?, paths: text("path")?, home: text("home")?, sha: text("sha")? }))
+    }
+}
+
+/// What is in the file.
+enum Earlier {
+    Nothing,
+    OtherJob,
+    Parts(Vec<Said>),
+}
+
+fn earlier(file: &Path) -> Result<Earlier, String> {
+    let text = match fs::read_to_string(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Earlier::Nothing),
+        read => read.map_err(|e| e.to_string())?,
+    };
+    let all: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if *all.get("job").ok_or("it doesn't say which job left it")? != this_job() {
+        return Ok(Earlier::OtherJob);
+    }
+    let parts = PARTS.into_iter().filter_map(|part| all.get(part).map(|one| Said::from_json(part, one)));
+    parts.collect::<Result<_, _>>().map(Earlier::Parts)
+}
+
+fn left() -> Result<Vec<Said>, Failure> {
+    let file = state_file(&var("RUNNER_TEMP")?);
+    let needs = "an earlier step of this job has to be tinkworks/ci-setup, of the same release as this one";
+    match earlier(&file) {
+        Ok(Earlier::Parts(parts)) => Ok(parts),
+        Ok(Earlier::Nothing) => Err(usage(format_args!("nothing says what to save: {needs}"))),
+        Ok(Earlier::OtherJob) => Err(usage(format_args!("{}: another job left it: {needs}", file.display()))),
+        Err(why) => Err(usage(format_args!("{}: {why}", file.display()))),
+    }
 }
 
 /// What came of one part, and the note for the log.
@@ -101,30 +204,27 @@ pub(crate) fn run(options: &Save, start: Instant) -> Result<(), Kind> {
     let parts = left().map_err(logged)?;
     if let Some(why) = held_back(options.on).map_err(logged)? {
         say::log(&format!("save: nothing is saved: {why}"));
-        return parts.iter().try_for_each(|found| append_output(&format!("{}=skipped\n", found.part))).map_err(logged);
+        return parts.iter().try_for_each(|said| append_output(&format!("{}=skipped\n", said.part()))).map_err(logged);
+    }
+    for part in PARTS.into_iter().filter(|part| parts.iter().all(|said| said.part() != *part)) {
+        say::log(&format!("{part}: not saved: no setup step of this job asked for it"));
     }
     let place = Place::read().map_err(logged)?;
-    let skipped = |found: &Found| match (found.word, found.part) {
-        ("hit", _) => Some("it was a hit"),
-        (_, "toolchain") if !options.toolchain => Some("the job says not to"),
-        _ if found.key.is_empty() => Some("the setup step could not make its key"),
-        _ => None,
-    };
-    let trimmed =
-        if options.trim && parts.iter().any(|found| found.part == "deps" && skipped(found).is_none()) { place.trim() } else { Ok(()) };
+    let deps_go = parts.iter().any(|said| said.part() == "deps" && matches!(place.judge(said, options.toolchain), Ok(Verdict::Save(_))));
+    let trimmed = if options.trim && deps_go { place.trim() } else { Ok(()) };
     let mut result = Ok(());
-    let one = |found: &Found| {
-        let saved = match skipped(found) {
-            Some(why) => Ok(("skipped", format!("not saved: {why}"))),
-            None if found.part == "deps" => trimmed.clone().and_then(|()| place.save(found)),
-            None => place.save(found),
-        };
+    let one = |said: &Said| {
+        let part = said.part();
+        let saved = place.judge(said, options.toolchain).and_then(|verdict| match verdict {
+            Verdict::Skip(why) => Ok(("skipped", format!("not saved: {why}"))),
+            Verdict::Save(found) => if part == "deps" { trimmed.clone() } else { Ok(()) }.and_then(|()| place.save(found)),
+        });
         let (word, why) = saved.as_ref().map_or_else(|f| ("failed", f.to_string()), |(word, _)| (*word, String::new()));
-        (found.part, word, why, report(found.part, start, saved.map(|(_, note)| ((), note))))
+        (part, word, why, report(part, start, saved.map(|(_, note)| ((), note))))
     };
     let one = &one;
     let done: Vec<_> = thread::scope(|s| {
-        let jobs: Vec<_> = parts.iter().map(|found| s.spawn(move || one(found))).collect();
+        let jobs: Vec<_> = parts.iter().map(|said| s.spawn(move || one(said))).collect();
         jobs.into_iter().map(join).collect()
     });
     for (part, word, why, saved) in done {
@@ -137,6 +237,12 @@ pub(crate) fn run(options: &Save, start: Instant) -> Result<(), Kind> {
         result = result.and(append_output(&format!("{part}={word}\n")).map_err(logged));
     }
     result
+}
+
+/// What to do about one part.
+enum Verdict<'a> {
+    Skip(&'static str),
+    Save(&'a Found),
 }
 
 /// Why this run doesn't save, if it doesn't.
@@ -206,6 +312,27 @@ impl Place {
         })
     }
 
+    /// The error is that nothing says which key fits what is on disk.
+    fn judge<'a>(&self, said: &'a Said, toolchain: bool) -> Result<Verdict<'a>, Failure> {
+        if said.part() == "toolchain" && !toolchain {
+            return Ok(Verdict::Skip("the job says not to"));
+        }
+        let found = match said {
+            Said::Found(found) => found,
+            Said::Unclear(_, why) => return Err(usage(why)),
+        };
+        if found.word == "hit" {
+            return Ok(Verdict::Skip("it was a hit"));
+        }
+        if found.key.is_empty() {
+            return Ok(Verdict::Skip("the setup step could not make its key"));
+        }
+        if self.home != Path::new(&found.home) {
+            return Err(usage(format_args!("$HOME is {}, and was {} in the setup step", self.home.display(), found.home)));
+        }
+        Ok(Verdict::Save(found))
+    }
+
     fn trim(&self) -> Result<(), Failure> {
         let failed = |why: String| Failure::new(Kind::Prune, format!("trimming the target directory: {why}"));
         env::set_current_dir(&self.workspace).map_err(|e| failed(format!("{}: {e}", self.workspace.display())))?;
@@ -225,6 +352,9 @@ impl Place {
             return Ok(("exists", format!("not saved: {} is there already", entry.key)));
         }
 
+        if found.part == "toolchain" {
+            whole_toolchains(&places)?;
+        }
         let archive = Archive(self.temp.join(format!(".ci-setup-{}-{}.tar.zst", found.part, process::id())));
         let disk = |e: io::Error| Failure::new(Kind::Disk, format!("{}: {e}", archive.0.display()));
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(&archive.0).map_err(disk)?;
@@ -240,6 +370,17 @@ impl Place {
         cache.finish(&entry, size)?;
         Ok(("saved", format!("saved: {}, {} MB", entry.key, size.div_ceil(1_000_000))))
     }
+}
+
+/// Refuses what a restore would: a toolchain that rustup never finished. The entry could not be replaced.
+fn whole_toolchains(places: &Places) -> Result<(), Failure> {
+    let mut all = Vec::new();
+    for top in places.tops(pack::names).map_err(|e| Failure::new(Kind::Disk, e))? {
+        if let Some(parent) = top.parent().filter(|_| top.symlink_metadata().is_ok()) {
+            all.extend(unpack::toolchains_at(parent, &top)?);
+        }
+    }
+    unpack::have_rustc(&all).map_err(|why| Failure::new(Kind::Damaged, format!("{why}: every restore would refuse the entry")))
 }
 
 #[cfg(test)]
