@@ -717,10 +717,11 @@ fn a_workspace_that_is_used_again_keeps_only_target_and_the_caches_paths() {
     assert_eq!(fs::read_to_string(job.workspace.join("Cargo.toml")).expect("the code"), "manifest 1");
     assert_eq!(in_workspace(&job, &["status", "--porcelain"]), "?? out/\n?? \"we ird/\"");
 
-    // The target directory has another name, and no cache is wanted.
+    // The next job's target directory has another name, and it wants no cache.
     leave(&job, &["build/x", "target/x"]);
     let mut command = job.command(&[&ONLY_CODE[..], &["--sha", &sha]].concat());
-    Ran::new(command.env("CARGO_TARGET_DIR", "build").output().expect("run ci-setup")).expect(0, &["ready"]);
+    command.env("GITHUB_RUN_ID", "2").env("CARGO_TARGET_DIR", "build");
+    Ran::new(command.output().expect("run ci-setup")).expect(0, &["ready"]);
     assert!(job.workspace.join("build/x").is_file() && job.workspace.join("target/x").is_file());
     assert!(!job.workspace.join("out").exists());
 }
@@ -1432,6 +1433,24 @@ mod save {
         // Another job's are leftovers.
         job.run_as("2", &TOOLS_ONLY).expect(0, &[]);
         assert!(!job.workspace.join("out").exists());
+
+        // Also where the steps disagree, and of two hits.
+        for hits in [false, true] {
+            let job = Job::new("save-paths-differ");
+            for path in ["one", "two"] {
+                if hits {
+                    let file = format!("{path}/built");
+                    job.cache(&DEPS_KEY.replace("deps-Linux-X64-test-", path), archive(&[Item::File(&file, b"x")]), Network::Good);
+                }
+                let word = if hits { "deps: hit" } else { "deps: miss" };
+                job.run(&["--skip", "toolchain", "--deps-prefix", path, "--deps-path", path]).expect(0, &[word]);
+                put(&job.workspace.join(path).join("built"), b"x");
+            }
+            for _ in 0..2 {
+                job.run(&TOOLS_ONLY).expect(0, &[]);
+            }
+            assert!(["one", "two"].iter().all(|path| job.workspace.join(path).join("built").is_file()), "hits: {hits}");
+        }
     }
 
     /// What is on disk may then fit neither key, and an entry is never overwritten.
@@ -1469,6 +1488,50 @@ mod save {
         job.run(&["save"]).expect(0, &["deps: not saved: it was a hit"]);
     }
 
+    /// A step for which GitHub's API failed has no key to compare. What its key would be made of tells instead.
+    #[test]
+    fn setup_steps_that_disagree_without_a_key_save_nothing() {
+        let say = "two setup steps of this job differ in its key, its paths or its commit";
+        for (part, other) in [("deps", "toolchain"), ("toolchain", "deps")] {
+            for (first, second) in [(true, false), (false, true)] {
+                let job = built(&format!("save-no-key-{part}"));
+                fs::remove_file(job.dir.join("temp/ci-setup-found.json")).expect("remove");
+                let step = |prefix: &str, api_fails: bool| {
+                    job.server.lock().expect("lock").api_refuses = api_fails.then_some((500, "X-A: b", ""));
+                    let option = format!("--{part}-prefix");
+                    let ran = job.run(&["--skip", other, "--cache-failure", "warn", &option, prefix]);
+                    ran.expect(0, &[if api_fails { "failed" } else { "miss" }]);
+                };
+                step("a-", first);
+                step("b-", second);
+                job.run(&["save"]).expect(2, &[&format!("{part}: failed"), say, "no key (prefix"]);
+                assert_eq!(keys(&job), Vec::<String>::new());
+                // The same prefix is the same request.
+                fs::remove_file(job.dir.join("temp/ci-setup-found.json")).expect("remove");
+                step("b-", true);
+                step("b-", false);
+                job.run(&["save"]).expect(0, &[&format!("{part}: saved: b-")]);
+            }
+        }
+
+        // The image is in the dependencies' key, and the files at the commit are in both.
+        let job = built("save-no-key-image");
+        let sha = job.commit("Cargo.lock", "lock 2");
+        for (args, image, code) in [(&[][..], "ubuntu26", 2), (&["--sha", &sha], "ubuntu24", 2), (&[], "ubuntu24", 0)] {
+            fs::remove_file(job.dir.join("temp/ci-setup-found.json")).expect("remove");
+            let step = |args: &[&str], image: &str| {
+                let args = [&["--skip", "toolchain", "--cache-failure", "warn"], args].concat();
+                Ran::new(job.command(&args).env("ImageOS", image).output().expect("run ci-setup"))
+            };
+            job.server.lock().expect("lock").api_refuses = Some((500, "X-A: b", ""));
+            step(&[], "ubuntu24").expect(0, &["no deps cache"]);
+            job.server.lock().expect("lock").api_refuses = None;
+            step(args, image).expect(0, &["deps: miss"]);
+            job.run(&["save"]).expect(code, &[if code == 0 { "deps: saved" } else { say }]);
+            assert_eq!(keys(&job).len(), usize::from(code == 0), "{args:?} {image}");
+        }
+    }
+
     /// The runner empties `RUNNER_TEMP` before a job. Where it couldn't, the file names another job's keys.
     #[test]
     fn another_jobs_file_is_never_used() {
@@ -1479,6 +1542,29 @@ mod save {
         assert_eq!(keys(&job), Vec::<String>::new());
         job.run_as("3", &["--skip", "toolchain", "--deps-prefix", "third-"]).expect(0, &[]);
         job.run_as("3", &["save"]).expect(0, &["deps: saved: third-", "toolchain: not saved: no setup step"]);
+
+        // A re-run has the same run id, and only the runner's own id tells two jobs of a matrix apart.
+        for name in ["GITHUB_RUN_ATTEMPT", "RUNNER_TRACKING_ID"] {
+            let job = built("save-stale-same-run");
+            let run = |value: &str, args: &[&str]| Ran::new(job.command(args).env(name, value).output().expect("run ci-setup"));
+            run("1", &[]).expect(0, &["deps: miss"]);
+            run("2", &["save"]).expect(2, &["another job left it"]);
+            assert_eq!(keys(&job), Vec::<String>::new(), "{name}");
+            run("1", &["save"]).expect(0, &["toolchain: saved", "deps: saved"]);
+        }
+    }
+
+    /// 0.4.0 left a file that names no job. That is a mistake in the workflow, so never only a warning.
+    #[test]
+    fn another_releases_file_is_named_as_such() {
+        let job = built("save-old-release");
+        let part = |key: &str, path: &str| json!({"found": "miss", "key": key, "path": path});
+        let old = json!({"toolchain": part(TOOLCHAIN_KEY, "~/.rustup/toolchains/1.*"), "deps": part(DEPS_KEY, "target")});
+        fs::write(job.dir.join("temp/ci-setup-found.json"), old.to_string()).expect("write");
+        for args in [&["save"][..], &["save", "--cache-failure", "warn"]] {
+            job.run(args).expect(2, &["it doesn't say which job left it", "of the same release as this one"]);
+        }
+        assert_eq!(keys(&job), Vec::<String>::new());
     }
 
     #[test]

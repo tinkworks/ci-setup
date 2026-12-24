@@ -837,7 +837,9 @@ fn ready(
             }
             let key = lookup.map_or_default(|l| l.key);
             let (paths, home) = (plan::path_lines(want.path).join("\n"), runner.home.display().to_string());
-            let left = Left { part: want.part.name(), word, key, paths, home, sha: code.sha.to_owned() };
+            let image = if want.part == Part::Deps { runner.image.clone().unwrap_or_default() } else { String::new() };
+            let (prefix, sha) = (want.prefix.clone(), code.sha.to_owned());
+            let left = Left { part: want.part.name(), word, key, paths, home, sha, prefix, image };
             if let Err(f) = set_outputs(&left) {
                 result = result.and(report("outputs", start, Err(f)));
             }

@@ -2,7 +2,7 @@
 //! a file, so that nobody copies its outputs.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -55,6 +55,10 @@ pub(crate) struct Found {
     pub(crate) home: String,
     /// The commit that the key is made of.
     pub(crate) sha: String,
+    /// What else the key is made of, and all that says so where there is no key.
+    pub(crate) prefix: String,
+    /// The runner's image, for the part whose key it goes into, if the runner says which.
+    pub(crate) image: String,
 }
 
 /// What the job's setup steps say of one part.
@@ -67,8 +71,8 @@ enum Said {
 const PARTS: [&str; 2] = ["toolchain", "deps"];
 
 /// Emptied by the runner before each job.
-fn state_file(temp: &str) -> PathBuf {
-    Path::new(temp).join("ci-setup-found.json")
+fn state_file(temp: &Path) -> PathBuf {
+    temp.join("ci-setup-found.json")
 }
 
 /// Which job this is. The file of another one can still be there where the runner could not empty its directory.
@@ -80,16 +84,35 @@ fn this_job() -> Value {
 
 /// Leaves what was found for `save`, with what earlier setup steps of this job left of the parts that this one skipped.
 /// Also when that is nothing: then there is nothing to save, and that is known. `sha` is the commit checked out now.
-pub(crate) fn leave(mut all: Vec<Found>, sha: &str) -> Result<(), Failure> {
+pub(crate) fn leave(all: Vec<Found>, sha: &str) -> Result<(), Failure> {
     let Ok(temp) = var("RUNNER_TEMP") else { return Ok(()) };
-    let file = state_file(&temp);
-    let mut parts = match earlier(&file) {
-        Ok(Earlier::Parts(parts)) => parts,
-        Ok(Earlier::Nothing | Earlier::OtherJob) => Vec::new(),
-        Err(why) => PARTS.map(|part| Said::Unclear(part, format!("what an earlier setup step left can't be read: {why}"))).into(),
+    let temp = Path::new(&temp);
+    add(temp, all, sha).map_err(|e| Failure::new(Kind::Disk, format!("{}: {e}", state_file(temp).display())))
+}
+
+fn add(temp: &Path, mut all: Vec<Found>, sha: &str) -> io::Result<()> {
+    fs::create_dir_all(temp)?;
+    // Two setup steps at the same time would each write what the other one didn't read. Locks the directory, so that
+    // no file is left. Where the disk has no locks, steps that run one after another don't need it.
+    let lock = File::open(temp)?;
+    let _ = lock.lock();
+    let file = state_file(temp);
+    let (mut parts, mut paths) = match earlier(&file) {
+        Ok(Earlier::Parts(parts, paths)) => (parts, paths),
+        Ok(Earlier::Nothing | Earlier::OtherJob) => (Vec::new(), Vec::new()),
+        Err(why) => {
+            let unclear = |part| Said::Unclear(part, format!("what an earlier setup step left can't be read: {why}"));
+            (PARTS.map(unclear).into(), Vec::new())
+        }
     };
+    for found in &all {
+        if !paths.contains(&found.paths) {
+            paths.push(found.paths.clone());
+        }
+    }
     let mut state = Map::new();
     state.insert("job".to_owned(), this_job());
+    state.insert("paths".to_owned(), paths.into());
     for part in PARTS {
         let before = parts.iter().position(|said| said.part() == part).map(|at| parts.swap_remove(at));
         let now = all.iter().position(|found| found.part == part).map(|at| all.swap_remove(at));
@@ -100,17 +123,19 @@ pub(crate) fn leave(mut all: Vec<Found>, sha: &str) -> Result<(), Failure> {
         };
         state.insert(part.to_owned(), said.to_json());
     }
-    let written = fs::create_dir_all(&temp).and_then(|()| fs::write(&file, Value::Object(state).to_string()));
-    written.map_err(|e| Failure::new(Kind::Disk, format!("{}: {e}", file.display())))
+    // Whole or not at all: `save` and other steps read it without the lock.
+    let new = temp.join(format!(".ci-setup-found-{}.json", process::id()));
+    let written = fs::write(&new, Value::Object(state).to_string()).and_then(|()| fs::rename(&new, &file));
+    written.inspect_err(|_| drop(fs::remove_file(&new)))
 }
 
-/// The paths that earlier setup steps of this job asked for: a later one cleans the workspace, and must leave them.
+/// All paths that earlier setup steps of this job asked for, also where they disagree: a later one cleans the workspace,
+/// and must leave them.
 pub(crate) fn earlier_paths() -> Vec<String> {
-    let Ok(Earlier::Parts(parts)) = var("RUNNER_TEMP").map_err(|f| f.to_string()).and_then(|temp| earlier(&state_file(&temp))) else {
-        return Vec::new();
-    };
-    let paths = |said| if let Said::Found(found) = said { found.paths } else { String::new() };
-    parts.into_iter().map(paths).collect()
+    match var("RUNNER_TEMP").map(|temp| earlier(&state_file(Path::new(&temp)))) {
+        Ok(Ok(Earlier::Parts(_, paths))) => paths,
+        _ => Vec::new(),
+    }
 }
 
 impl Said {
@@ -133,18 +158,26 @@ impl Said {
             return Self::Unclear(before.part, why);
         };
         let same_place = before.paths == now.paths && before.home == now.home;
-        // Without a key, the commit is what tells.
-        let same_key = if before.key.is_empty() || now.key.is_empty() { before.sha == now.sha } else { before.key == now.key };
+        // Without a key, what it would be made of tells: the prefix, the image, and files that the commit names.
+        let made_of = |found: &Found| [&found.prefix, &found.image, &found.sha].map(Clone::clone);
+        let no_key = before.key.is_empty() || now.key.is_empty();
+        let same_key = if no_key { made_of(&before) == made_of(&now) } else { before.key == now.key };
         if (same_place && same_key) || (before.word == "hit" && now.word == "hit") {
             return Self::Found(now);
         }
         let differ = "two setup steps of this job differ in its key, its paths or its commit, and what is there may fit neither";
-        Self::Unclear(now.part, format!("{differ}: {:?} and then {:?}", before.key, now.key))
+        let key = |found: &Found| match found.key.as_str() {
+            "" => format!("no key (prefix {:?}, image {:?}, commit {})", found.prefix, found.image, found.sha),
+            key => format!("{key:?}"),
+        };
+        Self::Unclear(now.part, format!("{differ}: {} and then {}", key(&before), key(&now)))
     }
 
     fn to_json(&self) -> Value {
         match self {
-            Self::Found(f) => json!({"found": f.word, "key": f.key, "path": f.paths, "home": f.home, "sha": f.sha}),
+            Self::Found(f) => json!({
+                "found": f.word, "key": f.key, "path": f.paths, "home": f.home, "sha": f.sha, "prefix": f.prefix, "image": f.image,
+            }),
             Self::Unclear(_, why) => json!({"unclear": why}),
         }
     }
@@ -157,7 +190,16 @@ impl Said {
         let found = text("found")?;
         let word = ["hit", "partial", "miss", "failed"].into_iter().find(|word| found == *word);
         let word = word.ok_or_else(|| format!("it doesn't say how {part} went"))?;
-        Ok(Self::Found(Found { part, word, key: text("key")?, paths: text("path")?, home: text("home")?, sha: text("sha")? }))
+        Ok(Self::Found(Found {
+            part,
+            word,
+            key: text("key")?,
+            paths: text("path")?,
+            home: text("home")?,
+            sha: text("sha")?,
+            prefix: text("prefix")?,
+            image: text("image")?,
+        }))
     }
 }
 
@@ -165,7 +207,8 @@ impl Said {
 enum Earlier {
     Nothing,
     OtherJob,
-    Parts(Vec<Said>),
+    /// What holds of each part, and all paths that were asked for.
+    Parts(Vec<Said>, Vec<String>),
 }
 
 fn earlier(file: &Path) -> Result<Earlier, String> {
@@ -177,18 +220,21 @@ fn earlier(file: &Path) -> Result<Earlier, String> {
     if *all.get("job").ok_or("it doesn't say which job left it")? != this_job() {
         return Ok(Earlier::OtherJob);
     }
+    let paths = all.get("paths").and_then(Value::as_array).ok_or("no paths")?;
+    let paths = paths.iter().map(|one| one.as_str().map(ToOwned::to_owned)).collect::<Option<_>>().ok_or("a path is no text")?;
     let parts = PARTS.into_iter().filter_map(|part| all.get(part).map(|one| Said::from_json(part, one)));
-    parts.collect::<Result<_, _>>().map(Earlier::Parts)
+    Ok(Earlier::Parts(parts.collect::<Result<_, _>>()?, paths))
 }
 
 fn left() -> Result<Vec<Said>, Failure> {
-    let file = state_file(&var("RUNNER_TEMP")?);
+    let file = state_file(Path::new(&var("RUNNER_TEMP")?));
     let needs = "an earlier step of this job has to be tinkworks/ci-setup, of the same release as this one";
     match earlier(&file) {
-        Ok(Earlier::Parts(parts)) => Ok(parts),
+        Ok(Earlier::Parts(parts, _)) => Ok(parts),
         Ok(Earlier::Nothing) => Err(usage(format_args!("nothing says what to save: {needs}"))),
         Ok(Earlier::OtherJob) => Err(usage(format_args!("{}: another job left it: {needs}", file.display()))),
-        Err(why) => Err(usage(format_args!("{}: {why}", file.display()))),
+        // Another release's file may lack what this one needs.
+        Err(why) => Err(usage(format_args!("{}: {why}: {needs}", file.display()))),
     }
 }
 
@@ -200,7 +246,8 @@ pub(crate) fn run(options: &Save, start: Instant) -> Result<(), Kind> {
         say::log(&f.to_string());
         f.kind
     };
-    // Also in a run that saves nothing, so that a pull request shows what main would trip over.
+    // Also in a run that saves nothing, so that a pull request shows what main would trip over. Never only a warning:
+    // the workflow is wrong, and every run would save nothing.
     let parts = left().map_err(logged)?;
     if let Some(why) = held_back(options.on).map_err(logged)? {
         say::log(&format!("save: nothing is saved: {why}"));
@@ -385,7 +432,43 @@ fn whole_toolchains(places: &Places) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
     use super::*;
+
+    /// Each reads the file, adds its part and writes it.
+    #[test]
+    fn setup_steps_at_the_same_time_keep_each_others_parts() {
+        // `CARGO_TARGET_TMPDIR`, found from target/debug/deps/<test>: cargo names it only to integration tests.
+        let test = env::current_exe().expect("the test's path");
+        let temp = test.ancestors().nth(3).expect("target").join(format!("tmp/same-time-{}", process::id()));
+        let found = |part: &'static str| Found {
+            part,
+            word: "miss",
+            key: "k".to_owned(),
+            paths: part.to_owned(),
+            home: "/home".to_owned(),
+            sha: "1".to_owned(),
+            prefix: String::new(),
+            image: String::new(),
+        };
+        let lost = (0..100).find(|_| {
+            let _ = fs::remove_file(state_file(&temp));
+            let both = Barrier::new(PARTS.len());
+            thread::scope(|s| {
+                for part in PARTS {
+                    let (temp, both) = (&temp, &both);
+                    s.spawn(move || {
+                        both.wait();
+                        add(temp, vec![found(part)], "1").expect("write");
+                    });
+                }
+            });
+            !matches!(earlier(&state_file(&temp)), Ok(Earlier::Parts(parts, paths)) if parts.len() == 2 && paths.len() == 2)
+        });
+        let _ = fs::remove_dir_all(&temp);
+        assert_eq!(lost, None);
+    }
 
     #[test]
     fn knows_a_strangers_run() {
