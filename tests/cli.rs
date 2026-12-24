@@ -4479,6 +4479,106 @@ mod runner_cmd {
     }
 }
 
+mod base_cmd {
+    use super::*;
+    use std::process::{Output, Stdio};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
+    }
+
+    fn commit(dir: &Path, message: &str) -> String {
+        git(dir, &["commit", "--quiet", "--allow-empty", &format!("--message={message}")]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn base(dir: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        command.arg("base").args(args).current_dir(dir).stdin(Stdio::null()).output().expect("run base")
+    }
+
+    /// Only the id is on stdout: the caller takes all of it.
+    #[track_caller]
+    fn gives(out: &Output, id: &str) {
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{id}\n"));
+    }
+
+    #[track_caller]
+    fn fails(out: &Output, code: i32, says: &str) {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(err.contains(says), "{err}");
+    }
+
+    #[test]
+    fn the_base_is_the_first_parent_or_the_commit_given() {
+        let dir = scratch("base-parent");
+        let repo = &dir.0;
+        git(repo, &["init", "--quiet", "--initial-branch=main"]);
+        // Its message has a line like a header's: still a first commit.
+        let first = commit(repo, "one\n\nparent 0123456789012345678901234567890123456789");
+        let out = base(repo, &[]);
+        gives(&out, &first);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("first commit"));
+
+        git(repo, &["checkout", "--quiet", "-b", "change"]);
+        let change = commit(repo, "change");
+        gives(&base(repo, &[]), &first);
+        git(repo, &["checkout", "--quiet", "main"]);
+        let main = commit(repo, "main");
+        // As GitHub makes a pull request's merge commit: main is the first parent.
+        git(repo, &["merge", "--quiet", "--no-ff", "--message=merge", "change"]);
+        gives(&base(repo, &[]), &main);
+
+        gives(&base(repo, &["change"]), &change);
+        git(repo, &["tag", "--annotate", "--message=t", "v1", &first]);
+        gives(&base(repo, &["v1"]), &first);
+    }
+
+    #[test]
+    fn a_base_that_is_not_there_is_an_error() {
+        let dir = scratch("base-missing");
+        let (repo, shallow) = (dir.0.join("repo"), dir.0.join("shallow"));
+        fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        fails(&base(&repo, &[]), 3, "HEAD");
+        commit(&repo, "one");
+        let second = commit(&repo, "two");
+        commit(&repo, "three");
+        let from = format!("file://{}", repo.display());
+        let to = shallow.to_str().expect("UTF-8");
+        git(&dir.0, &["clone", "--quiet", "--depth=1", &from, to]);
+        fails(&base(&shallow, &[]), 3, "fetch-depth: 2");
+        git(&shallow, &["fetch", "--quiet", "--depth=2", "origin", "main"]);
+        gives(&base(&shallow, &[]), &second);
+
+        for not_one in ["no-such", "^main", "main~2..main", "--all", "0000000000000000000000000000000000000000"] {
+            fails(&base(&repo, &["--", not_one]), 3, "base: ");
+        }
+        fails(&base(&repo, &[""]), 2, "COMMIT");
+    }
+
+    #[test]
+    fn a_tool_is_not_a_part_of_base() {
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup"))
+            .args(["--tools-file", "tools.json", "--tool", "lock-rules", "base"])
+            .output()
+            .expect("run base");
+        fails(&out, 2, "--tool does not go with base");
+    }
+}
+
 #[test]
 fn license_is_one_choice_everywhere() {
     let root = env!("CARGO_MANIFEST_DIR");

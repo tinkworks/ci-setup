@@ -338,6 +338,29 @@ Four setup steps are ports of rust-build's `scripts/ci/` helpers, so a repositor
   is used or skipped for a fork's PR, a warning naming both repositories when `REPO` isn't home, and fails (1) on a
   malformed pool instead of guessing.
 
+## The commit to compare with
+
+`ci-setup base [COMMIT]` prints the full id of the commit that a check of a change compares with, so that every check of
+a job picks the same one. It is in the first release after 0.3.12.
+
+```yaml
+- run: |
+    base=$(ci-setup base)
+    repo-rules check --base "$base"
+    lock-rules --base "$base" --warn duplicate --warn source
+```
+
+- Without `COMMIT` it is `HEAD^1`: for a pull request's merge commit the branch it merges into, for a push the commit
+  before the last. A push of several commits is compared with the last one's parent only.
+- A repository's first commit has nothing before it, so it is compared with itself: a check of what changed finds
+  nothing, and a line on stderr says why.
+- The checkout needs two commits (`fetch-depth: 2`). With one, the parent is known but not there: that is exit code 3,
+  not a first commit.
+- `COMMIT` is any name git knows, such as `origin/main`, and is taken as it is, not as the merge base with it. One that
+  git doesn't know is exit code 3, an empty one 2: neither falls back to `HEAD^1`.
+
+Assign it first, as above. In `lock-rules --base "$(ci-setup base)"` the shell drops the exit code.
+
 ## Without the action: getting ci-setup itself
 
 A job that doesn't use the action, a Makefile or a new machine has no ci-setup to start with. Copy
@@ -443,7 +466,7 @@ arguments, so a later step that pushes needs its own.
 | 0 | Ready. A miss is named. |
 | 1 | The action could not get the pinned binary |
 | 2 | Bad usage, or a variable GitHub sets is missing |
-| 3 | git could not fetch or check out the commit |
+| 3 | git could not fetch or check out the commit, or `base` found no commit to compare with |
 | 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, the token can't read it, or a `rust-toolchain` differs from `rust-toolchain.toml` |
 | 5 | GitHub's API, the cache service or a download failed, after three tries |
 | 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be |

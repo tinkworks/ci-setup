@@ -9,7 +9,7 @@ pub(crate) enum Kind {
     Budget = 1,
     /// A bad option, or a variable GitHub sets is missing. clap uses 2 too.
     Usage = 2,
-    /// git could not fetch or check out the commit.
+    /// git could not fetch or check out the commit, or `base` found no commit to compare with.
     Code = 3,
     /// `rust-toolchain.toml` or `Cargo.lock` isn't at the commit, the token can't read it, or rustup would use another file.
     KeyFile = 4,
