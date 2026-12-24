@@ -57,26 +57,38 @@ function warnBeforeThePin() {
   }
 }
 
-async function main() {
-  warnBeforeThePin();
-  const input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
-  const args = OPTIONS.filter(input).map((name) => `--${name}=${input(name)}`);
+const input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
+/** The options that have a value: an empty one is the binary's default. */
+const given = (names) => names.filter(input).map((name) => `--${name}=${input(name)}`);
+
+/** Runs the pinned binary with these arguments. Its exit code is the step's. */
+async function launch(args, title) {
+  try {
+    warnBeforeThePin();
+    const env = { ...process.env, GITHUB_TOKEN: input("token") };
+    delete env.INPUT_TOKEN;
+    const run = spawnSync(await install(), args, { env, stdio: "inherit" });
+    if (run.error) throw run.error;
+    if (run.status !== 0) {
+      console.log(`::error title=${title}::exit code ${run.status ?? run.signal}; the log above says why`);
+      process.exitCode = run.status ?? 1;
+    }
+  } catch (error) {
+    console.log(`::error title=${title}::${error.message}`);
+    process.exitCode = 1;
+  }
+}
+
+function setup() {
+  const args = given(OPTIONS);
   for (const part of input("skip").split(/[\s,]+/).filter(Boolean)) args.push(`--skip=${part}`);
   // Sibling tools: the names go to the binary one by one, with the pins of this commit's tools.json. It rejects a name
   // that file doesn't list (exit 2) before anything is touched.
   const tools = input("tools").split(/\s+/).filter(Boolean);
   if (tools.length) args.push("--tools-file", join(__dirname, "tools.json"), ...tools.flatMap((tool) => ["--tool", tool]));
-  const env = { ...process.env, GITHUB_TOKEN: input("token") };
-  delete env.INPUT_TOKEN;
-  const run = spawnSync(await install(), args, { env, stdio: "inherit" });
-  if (run.error) throw run.error;
-  if (run.status !== 0) {
-    console.log(`::error title=ci-setup::exit code ${run.status ?? run.signal}; the log above says why`);
-    process.exitCode = run.status ?? 1;
-  }
+  return launch(args, "ci-setup");
 }
 
-main().catch((error) => {
-  console.log(`::error title=ci-setup::${error.message}`);
-  process.exitCode = 1;
-});
+module.exports = { given, launch };
+// save/index.js uses the same launcher.
+if (require.main === module) setup();

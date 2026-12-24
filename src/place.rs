@@ -4,6 +4,7 @@
 //! `../../../.rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/rustc`: `..` is normal. What an
 //! archive may touch is therefore the paths the job asked for, and nothing else.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -45,6 +46,21 @@ impl Places {
             }
         }
         Ok(())
+    }
+
+    /// The paths to save, whether they are there or not. `names` gives those in a directory, for a line that ends in
+    /// `*`. A path below another one is left out: it goes with that one.
+    pub(crate) fn tops(&self, names: impl Fn(&Path) -> Result<Vec<OsString>, String>) -> Result<Vec<PathBuf>, String> {
+        let mut all = BTreeSet::new();
+        for place in &self.places {
+            if place.any_ending {
+                all.extend(names(&place.parent)?.iter().filter(|name| place.covers(name)).map(|name| place.parent.join(name)));
+            } else {
+                all.insert(place.parent.join(&place.name));
+            }
+        }
+        let below = |path: &Path| path.ancestors().skip(1).any(|above| all.contains(above));
+        Ok(all.iter().filter(|path| !below(path)).cloned().collect())
     }
 
     /// Where the entry `name` goes, or `None` if that is outside every place.
@@ -213,6 +229,19 @@ mod tests {
         assert_eq!(located(&p, "/home/runner/.cargo/.crates.toml").as_deref(), Some("/home/runner/.cargo|.crates.toml"));
         assert_eq!(located(&p, "~x").as_deref(), Some("/home/runner/work/app/app|~x"));
         assert_eq!(located(&places(&["/op*"]), "/opt/x").as_deref(), Some("/|opt/x"));
+    }
+
+    #[test]
+    fn lists_what_to_save() {
+        let names = |dir: &Path| match dir.to_str() {
+            Some("/home/runner/.rustup/toolchains") => Ok(["1.99.1-x", "1.98.0-x", "stable-x"].map(OsString::from).to_vec()),
+            _ => Err("no such directory".to_owned()),
+        };
+        let p = places(&["target", "target/debug", "~/.rustup/toolchains/1.*", "./target"]);
+        let want =
+            ["/home/runner/.rustup/toolchains/1.98.0-x", "/home/runner/.rustup/toolchains/1.99.1-x", "/home/runner/work/app/app/target"];
+        assert_eq!(p.tops(names), Ok(want.map(PathBuf::from).to_vec()));
+        assert!(places(&["~/x*"]).tops(names).is_err());
     }
 
     #[test]

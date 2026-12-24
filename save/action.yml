@@ -1,0 +1,28 @@
+name: ci-setup save
+description: Saves the toolchain and the dependencies that this job's ci-setup step missed. The job's last step.
+branding:
+  icon: zap
+  color: orange
+inputs:
+  on:
+    description: >-
+      Which runs save. `default-branch` is a push to the default branch; `always` is every run but one for a fork's pull
+      request.
+    default: default-branch
+  toolchain:
+    description: "`false` leaves the toolchain unsaved, for a job that added a component to it."
+    default: "true"
+  trim:
+    description: "`true` runs `ci-setup workspace-cache trim` before the dependencies are saved."
+    default: "false"
+  cache-failure:
+    description: What a cache that could not be saved does. `warn` says so on the run's page; `fail` fails the step.
+    default: warn
+outputs:
+  toolchain:
+    description: saved, exists (nothing was sent), skipped or failed. Empty when the setup step left it out.
+  deps:
+    description: The same for the dependencies.
+runs:
+  using: node24
+  main: index.js

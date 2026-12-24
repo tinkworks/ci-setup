@@ -19,27 +19,13 @@ archives from the same machine: no network. Keys shortened here.)
 
 ## Use
 
-It takes the place of `actions/checkout`, the toolchain's install or cache, and the restoring half of the dependency
-cache. Saving stays with `actions/cache/save`, in the job that should save:
+It takes the place of `actions/checkout`, the toolchain's install or cache, and the dependency cache. The first step
+restores, and the last one [saves](#saving) what it missed:
 
 ```yaml
 - uses: tinkworks/ci-setup@<commit> # the commit that the tag v1.2.3 points to
-  id: setup
 - run: cargo test --locked
-
-- if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
-  uses: actions/cache/save@v6
-  with:
-    path: ${{ steps.setup.outputs.toolchain-path }}
-    key: ${{ steps.setup.outputs.toolchain-key }}
-# What tests left behind. One symlink there that leads out of `target` gets the whole entry refused.
-- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-  run: rm -rf target/tmp
-- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-  uses: actions/cache/save@v6
-  with:
-    path: ${{ steps.setup.outputs.deps-path }}
-    key: ${{ steps.setup.outputs.deps-key }}
+- uses: tinkworks/ci-setup/save@<commit> # the same commit
 ```
 
 It has to run as an action: GitHub gives the cache service's address and token only to actions. The action is one
@@ -82,6 +68,51 @@ An entry is found only under the paths it was saved with, letter for letter. The
 `hashFiles('rust-toolchain.toml')` gives, so an entry that `actions/cache` saved under
 `toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}` for `~/.rustup/toolchains/1.*`
 has the key and version the defaults ask for.
+
+## Saving
+
+`tinkworks/ci-setup/save`, as the job's last step, saves the toolchain and the dependencies at the same time, each unless
+it was a hit. It needs no inputs: the setup step leaves what it found, the keys and the paths in a file under
+`RUNNER_TEMP`. Pin both to the same commit. It is in the first release after 0.3.12: until `binary.json` pins that one, a
+commit of `main` has the sub-action but runs a binary without `save`, and the step fails with exit code 2.
+
+```yaml
+- uses: tinkworks/ci-setup/save@<commit>
+```
+
+| Input | Default | |
+| --- | --- | --- |
+| `on` | `default-branch` | Which runs save: a push to the default branch, or `always`. |
+| `toolchain` | `true` | `false` leaves the toolchain unsaved, for a job that added a component to it. |
+| `trim` | `false` | `true` runs [`workspace-cache trim`](#the-workspace-members-cache) before the dependencies are saved. |
+| `cache-failure` | `warn` | What a cache that could not be saved does: `warn` and go on, or `fail` the step. |
+
+Outputs: `toolchain` and `deps`, each `saved`, `exists` (there is such an entry, or another job is saving it), `skipped` or
+`failed`, and empty when the setup step left it out.
+
+- A failed job saves nothing, as the step doesn't run then.
+- A run for a fork's pull request never saves, also with `on: always`. That holds for `pull_request_target`, for
+  `workflow_run` after a fork's run, and for a comment on any pull request, as the event doesn't say whose it is.
+- `tmp` in a cargo target directory (one with a `.rustc_info.json`) is left out of the entry, not deleted: only tests
+  write there. Any other symlink that leads out of the entry's paths, or anything that is no file, directory or symlink,
+  gets the entry refused here, by name, before anything is sent: every restore would refuse it, and an entry is never
+  overwritten.
+- After an entry was refused, `save` fills the key that replaces it: the setup step's `-again`.
+- The archive is written under `RUNNER_TEMP` first, so the disk needs room for it.
+- The entries are `actions/cache`'s: the same version, names and compression, so `actions/cache/restore` finds them.
+
+To save with `actions/cache/save` instead, give the setup step an `id` and use its outputs:
+
+```yaml
+# What tests left behind. One symlink there that leads out of `target` gets the whole entry refused.
+- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+  run: rm -rf target/tmp
+- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+  uses: actions/cache/save@v6
+  with:
+    path: ${{ steps.setup.outputs.deps-path }}
+    key: ${{ steps.setup.outputs.deps-key }}
+```
 
 ## What the dependencies' key covers
 
@@ -285,7 +316,9 @@ Four setup steps are ports of rust-build's `scripts/ci/` helpers, so a repositor
     `actionlint_<version>_<os>_<arch>.tar.gz` from rhysd/actionlint, and an existing `DIR/actionlint -version` at
     the pinned version is kept without downloading.
 
-  Exit codes: 0 done, 1 a pin, download, checksum or extraction failed, 2 bad usage.
+  Exit codes: 0 done, 1 a pin is missing or a file could not be read or written, 2 bad usage, 5 a download failed
+  after three tries (rerun the job), 11 an archive's SHA-256 is not the pinned one or it could not be unpacked. Up to
+  0.3.12, 5 and 11 were 1 too.
 - **`ci-setup apt <package>...`** installs Debian packages on a throwaway CI VM the way `apt-install.sh` did: no
   recommends, no fsync per file, no pty, no prompts, no needrestart, and the man-db marker (`MAN_DB_AUTO_UPDATE`,
   else `/var/lib/man-db/auto-update`) removed so no index rebuild follows. It tries the runner image's package index
@@ -304,6 +337,54 @@ Four setup steps are ports of rust-build's `scripts/ci/` helpers, so a repositor
   `.github/home-repository`) and no fork pull request is being built (`HEAD_REPO`). It prints a notice when the pool
   is used or skipped for a fork's PR, a warning naming both repositories when `REPO` isn't home, and fails (1) on a
   malformed pool instead of guessing.
+
+## The commit to compare with
+
+`ci-setup base [COMMIT]` prints the full id of the commit that a check of a change compares with, so that every check of
+a job picks the same one. It is in the first release after 0.3.12.
+
+```yaml
+- run: |
+    base=$(ci-setup base)
+    repo-rules check --base "$base"
+    lock-rules --base "$base" --warn duplicate --warn source
+```
+
+- Without `COMMIT` it is `HEAD^1`: for a pull request's merge commit the branch it merges into, for a push the commit
+  before the last. A push of several commits is compared with the last one's parent only.
+- A repository's first commit has nothing before it, so it is compared with itself: a check of what changed finds
+  nothing, and a line on stderr says why.
+- The checkout needs two commits (`fetch-depth: 2`). With one, the parent is known but not there: that is exit code 3,
+  not a first commit.
+- `COMMIT` is any name git knows, such as `origin/main`, and is taken as it is, not as the merge base with it. One that
+  git doesn't know is exit code 3, an empty one 2: neither falls back to `HEAD^1`.
+
+Assign it first, as above. In `lock-rules --base "$(ci-setup base)"` the shell drops the exit code.
+
+## Without the action: getting ci-setup itself
+
+A job that doesn't use the action, a Makefile or a new machine has no ci-setup to start with. Copy
+[`scripts/get-ci-setup.sh`](scripts/get-ci-setup.sh) into the repository. It needs bash, curl, tar, awk and `sha256sum`
+or `shasum`, and pins like those of any other tool, in the current directory:
+
+```text
+# ci/tools.txt
+ci-setup 0.3.12 -
+
+# ci/tools.sha256: one line for each machine, from the release's .sha256 files
+<sha256>  ci-setup-x86_64-unknown-linux-musl-v0.3.12.tar.gz
+```
+
+```bash
+scripts/get-ci-setup.sh                                  # prints the checked binary's path
+scripts/get-ci-setup.sh tools path tinkworks/repo-rules  # runs it with these arguments
+```
+
+It downloads the release's archive once into `PINNED_DIR` (or `target/tools`) as `ci-setup-<sha256>`, and checks the
+SHA-256 before it unpacks or runs anything. A pin that is missing, malformed or there twice is exit code 1, a download
+that failed after its retries 5, a wrong SHA-256 or an archive that can't be unpacked 11, and a machine without a build
+(Windows, Intel Macs) 2. No option skips the check. As with `tools path`, a binary that is already in that directory under
+its name isn't checked again. A ci-setup that is on the `PATH` isn't used.
 
 ## The sibling tools
 
@@ -385,7 +466,7 @@ arguments, so a later step that pushes needs its own.
 | 0 | Ready. A miss is named. |
 | 1 | The action could not get the pinned binary |
 | 2 | Bad usage, or a variable GitHub sets is missing |
-| 3 | git could not fetch or check out the commit |
+| 3 | git could not fetch or check out the commit, or `base` found no commit to compare with |
 | 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, the token can't read it, or a `rust-toolchain` differs from `rust-toolchain.toml` |
 | 5 | GitHub's API, the cache service or a download failed, after three tries |
 | 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be |

@@ -1,6 +1,7 @@
 //! Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dependency cache, at the same time.
 
 mod apt;
+mod base;
 mod caches;
 mod cap;
 mod code;
@@ -9,17 +10,20 @@ mod failure;
 mod gitdir;
 mod github;
 mod host;
+mod pack;
 mod pin;
 mod place;
 mod plan;
 mod prune;
 mod recover;
 mod runner;
+mod save;
 mod say;
 mod services;
 mod target;
 mod tools;
 mod unpack;
+mod upload;
 mod workspace;
 
 use std::env;
@@ -34,6 +38,7 @@ use std::sync::LazyLock;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ureq::Agent;
 
@@ -43,6 +48,7 @@ use failure::{Failure, Kind};
 use github::{ActionCaches, Cache, Found, Repo};
 use place::Places;
 use plan::{Built, Lookup};
+use save::{Found as Left, Save};
 use tools::Tool;
 use unpack::Stage;
 
@@ -57,9 +63,11 @@ use unpack::Stage;
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
-                  --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status. \
+                  --cache-failure warn, 5, 6 and 7 are a warning and 0; `save` has the same codes (6 nothing to save, 7 what a restore \
+                  would refuse, 10 the trim failed), and with it all but 2 are a warning. `recover` exits with its command's status. \
                   `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage. `pin` is 1 on any failure and 2 on bad usage. \
-                  `tools`, `apt`, `services` and `runner` are 1 on an operational failure and 2 on bad usage."
+                  `tools`, `apt`, `services` and `runner` are 1 on an operational failure and 2 on bad usage; `tools path` and \
+                  `tools install` are 5 when a download failed and 11 when an archive's SHA-256 is not the pinned one or it can't be unpacked."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -131,6 +139,12 @@ enum Step {
     /// Picks a job's `runs-on`: the self-hosted pool for the home repository's own code only. The port
     /// of `runner.sh`.
     Runner(RunnerArgs),
+    /// Prints the full id of the commit to compare a change with: COMMIT, else `HEAD^1`, else (a repository's first
+    /// commit) `HEAD`. A parent that wasn't fetched is exit code 3.
+    Base(Base),
+    /// Saves what the setup step of this job missed: the toolchain and the dependencies, at the same time. The last
+    /// step of a job, run through the action `tinkworks/ci-setup/save`.
+    Save(Save),
 }
 
 #[derive(Args)]
@@ -220,6 +234,13 @@ pub(crate) enum ServicesCommand {
         #[arg(value_name = "DOCKER", trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         docker: Vec<String>,
     },
+}
+
+#[derive(Args)]
+struct Base {
+    /// Compare with this commit instead, such as `origin/main`: any name git knows.
+    #[arg(value_name = "COMMIT", value_parser = NonEmptyStringValueParser::new())]
+    commit: Option<String>,
 }
 
 #[derive(Args)]
@@ -460,6 +481,16 @@ fn main() -> ExitCode {
             say::log("--tool does not go with runner: it only picks a runner");
             Err(Kind::Usage)
         }
+        Some(Step::Base(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with base: it only names a commit");
+            Err(Kind::Usage)
+        }
+        Some(Step::Base(step)) => base::run(step.commit.as_deref()),
+        Some(Step::Save(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with save: it only saves the caches");
+            Err(Kind::Usage)
+        }
+        Some(Step::Save(step)) => save::run(step, Instant::now()),
         Some(Step::Pin(step)) => return pin::run(&step.version, &step.release, &step.dist),
         Some(Step::Tools(step)) => return tools::run_command(&step.command),
         Some(Step::Apt(step)) => return apt::run(&step.packages),
@@ -783,6 +814,7 @@ fn ready(
         let checked_out = join(code_job);
         let two_files = if checked_out.is_ok() { one_toolchain_file(&runner.workspace).err() } else { None };
         let mut result = checked_out;
+        let mut found = Vec::new();
         for job in jobs {
             let (want, mut lookup, mut restored, why) = join(job);
             if let Some(f) = &two_files {
@@ -803,9 +835,15 @@ fn ready(
             if want.part == Part::Toolchain && (go_on || word == "miss") && checked_out.is_ok() {
                 result = result.and(report("toolchain", start, install(runner)));
             }
-            if let Err(f) = set_outputs(want, lookup.as_ref(), word) {
+            let key = lookup.map_or_default(|l| l.key);
+            let left = Left { part: want.part.name(), word, key, paths: plan::path_lines(want.path).join("\n") };
+            if let Err(f) = set_outputs(&left) {
                 result = result.and(report("outputs", start, Err(f)));
             }
+            found.push(left);
+        }
+        if let Err(f) = save::leave(&found) {
+            result = result.and(report("outputs", start, Err(f)));
         }
         // A tool's failure is never only a warning.
         let got = tool_jobs.into_iter().map(join).fold(Ok(()), Result::and);
@@ -965,11 +1003,13 @@ fn add_to_path(dir: &Path) -> Result<((), String), Failure> {
 }
 
 /// Gives later steps what `actions/cache/save` needs to fill a miss. Without a lookup there is no key.
-fn set_outputs(want: &Want<'_>, lookup: Option<&Lookup>, word: &str) -> Result<(), Failure> {
+fn set_outputs(found: &Left) -> Result<(), Failure> {
+    let Left { part, word, key, paths } = found;
+    append_output(&format!("{part}={word}\n{part}-key={key}\n{part}-path<<END-OF-PATHS\n{paths}\nEND-OF-PATHS\n"))
+}
+
+fn append_output(text: &str) -> Result<(), Failure> {
     let Ok(file) = var("GITHUB_OUTPUT") else { return Ok(()) };
-    let (name, key) = (want.part.name(), lookup.map_or("", |l| &l.key));
-    let paths = plan::path_lines(want.path).join("\n");
-    let text = format!("{name}={word}\n{name}-key={key}\n{name}-path<<END-OF-PATHS\n{paths}\nEND-OF-PATHS\n");
     let written = OpenOptions::new().append(true).create(true).open(&file).and_then(|mut f| f.write_all(text.as_bytes()));
     written.map_err(|e| Failure::new(Kind::Disk, format!("{file}: {e}")))
 }

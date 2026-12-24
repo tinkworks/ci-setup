@@ -11,6 +11,10 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/download.rs`: one file as a stream, in parallel ranges, with retries.
 - `src/unpack.rs`: tar.zst into a staging directory beside its place, then a rename. Nothing is visible under its
   real name before the last byte is checked.
+- `src/save.rs`: `ci-setup save`: which runs save, what the setup step left in `RUNNER_TEMP`, and both parts side by
+  side. Never for a stranger's code: what it saves runs in later jobs.
+- `src/pack.rs`: a tar.zst as `actions/cache` writes it, and the refusal of what `src/unpack.rs` would refuse.
+- `src/upload.rs`: one file to the cache's storage, in parallel blocks. Its URL is a credential too.
 - `src/github.rs`: a file and the list of files at a commit, and a cache entry's signed URL. That URL is a credential:
   never print it.
 - `src/code.rs`: git. The token is only in git's environment. It cleans a workspace that is used again before any cache is
@@ -32,13 +36,15 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   tag that exists already. The port of `scripts/pin-binary.sh` and `scripts/pin.js`.
 - `src/tools.rs`: `--tool` (from `tools.json`) and `ci-setup tools` (from `ci/tools.txt` and `ci/tools.sha256`):
   version and installer arguments, the checked binary `path`, and `install` onto `$GITHUB_PATH`; actionlint is a
-  pinned release of its own. A tool's failure is never only a warning.
+  pinned release of its own. A failed download is 5 there and a bad archive 11. A tool's failure is never only a warning.
 - `src/apt.rs`: `ci-setup apt <package>...`: the fast apt install (no recommends/fsync/pty/prompts/needrestart/man-db
   rebuild) with the image-index retry, the port of rust-build's `apt-install.sh`.
 - `src/services.rs`: `ci-setup services start|wait|tls`: Postgres majors and Valkey containers in the background, the
   health wait and the TLS reload, the port of `services.sh`.
 - `src/runner.rs`: `ci-setup runner <id> <hosted>`: the self-hosted pool only for the home repository's own code,
   never for a fork's pull request, the port of `runner.sh`.
+- `src/base.rs`: `ci-setup base [COMMIT]`: the commit a check compares with: `HEAD^1`, or `HEAD` on a first commit. A
+  parent that a shallow clone didn't fetch is an error, never a first commit.
 - `src/workspace.rs`: `ci-setup workspace-cache`: the workspace members' build artifacts packed per main commit
   (`pack`/`unpack` a directory holding `ws.tar` and the checkout's `files` list, `trim` before the dependencies
   are saved), in both cargo layouts (up to 1.99 `.fingerprint/`/`build/`/`deps/` entries and 1.100
@@ -46,12 +52,14 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/failure.rs`: the exit codes.
 - `src/say.rs`: all that is printed. It breaks the commands the runner would obey, so nothing prints past it.
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.
-- `action.yml`, `index.js`, `binary.json`, `tools.json`: the action, its launcher, the release it pins, and the
+- `action.yml`, `save/`, `index.js`, `binary.json`, `tools.json`: the action, its sub-action, their launcher, the release it pins, and the
   sibling tools' versions and SHA-256s that this release names.
 - `tests/cli.rs`, `tests/fake/`: the built binary, the action and `scripts/tool-pins.py` against a fake GitHub on this
   machine. Needs git, node and python3.
 - `scripts/pinned-binary.sh`, `ci/tools.txt`, `ci/tools.sha256`: the released release-plan that the Release workflow
   and ci.yml's `scope` job run.
+- `scripts/get-ci-setup.sh`: gets the pinned ci-setup where there is none, for other repositories to copy. Its exit codes
+  are those of `ci-setup tools path`; it needs no other file of this repository.
 - `scripts/tool-pins.py`, `.github/workflows/tool-pins.yml`: `check` fails when a pin in `tools.json` isn't the tool's
   latest release or its SHA-256 isn't the release's, daily and on a pull request that changes the pins. `update` moves
   the pins. `ci/tools.txt` is not its: the template's copy.

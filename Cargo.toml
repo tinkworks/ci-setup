@@ -21,7 +21,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde_json = { version = "1", default-features = false, features = ["std", "preserve_order"] }
 tar = { version = "0.4.46", default-features = false }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-zstd = { version = "0.14", default-features = false }
+# `zstdmt`: `save` compresses on every core, as actions/cache does.
+zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
 
 [lints.rust]
 unsafe_code = "forbid"
