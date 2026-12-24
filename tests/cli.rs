@@ -717,10 +717,11 @@ fn a_workspace_that_is_used_again_keeps_only_target_and_the_caches_paths() {
     assert_eq!(fs::read_to_string(job.workspace.join("Cargo.toml")).expect("the code"), "manifest 1");
     assert_eq!(in_workspace(&job, &["status", "--porcelain"]), "?? out/\n?? \"we ird/\"");
 
-    // The target directory has another name, and no cache is wanted.
+    // The next job's target directory has another name, and it wants no cache.
     leave(&job, &["build/x", "target/x"]);
     let mut command = job.command(&[&ONLY_CODE[..], &["--sha", &sha]].concat());
-    Ran::new(command.env("CARGO_TARGET_DIR", "build").output().expect("run ci-setup")).expect(0, &["ready"]);
+    command.env("GITHUB_RUN_ID", "2").env("CARGO_TARGET_DIR", "build");
+    Ran::new(command.output().expect("run ci-setup")).expect(0, &["ready"]);
     assert!(job.workspace.join("build/x").is_file() && job.workspace.join("target/x").is_file());
     assert!(!job.workspace.join("out").exists());
 }
