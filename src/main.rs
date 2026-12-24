@@ -1,6 +1,7 @@
 //! Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dependency cache, at the same time.
 
 mod apt;
+mod base;
 mod caches;
 mod cap;
 mod code;
@@ -37,6 +38,7 @@ use std::sync::LazyLock;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ureq::Agent;
 
@@ -137,6 +139,9 @@ enum Step {
     /// Picks a job's `runs-on`: the self-hosted pool for the home repository's own code only. The port
     /// of `runner.sh`.
     Runner(RunnerArgs),
+    /// Prints the full id of the commit to compare a change with: COMMIT, else `HEAD^1`, else (a repository's first
+    /// commit) `HEAD`. A parent that wasn't fetched is exit code 3.
+    Base(Base),
     /// Saves what the setup step of this job missed: the toolchain and the dependencies, at the same time. The last
     /// step of a job, run through the action `tinkworks/ci-setup/save`.
     Save(Save),
@@ -229,6 +234,13 @@ pub(crate) enum ServicesCommand {
         #[arg(value_name = "DOCKER", trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         docker: Vec<String>,
     },
+}
+
+#[derive(Args)]
+struct Base {
+    /// Compare with this commit instead, such as `origin/main`: any name git knows.
+    #[arg(value_name = "COMMIT", value_parser = NonEmptyStringValueParser::new())]
+    commit: Option<String>,
 }
 
 #[derive(Args)]
@@ -469,6 +481,11 @@ fn main() -> ExitCode {
             say::log("--tool does not go with runner: it only picks a runner");
             Err(Kind::Usage)
         }
+        Some(Step::Base(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with base: it only names a commit");
+            Err(Kind::Usage)
+        }
+        Some(Step::Base(step)) => base::run(step.commit.as_deref()),
         Some(Step::Save(_)) if !cli.tool.is_empty() => {
             say::log("--tool does not go with save: it only saves the caches");
             Err(Kind::Usage)

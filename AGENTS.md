@@ -43,6 +43,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   health wait and the TLS reload, the port of `services.sh`.
 - `src/runner.rs`: `ci-setup runner <id> <hosted>`: the self-hosted pool only for the home repository's own code,
   never for a fork's pull request, the port of `runner.sh`.
+- `src/base.rs`: `ci-setup base [COMMIT]`: the commit a check compares with: `HEAD^1`, or `HEAD` on a first commit. A
+  parent that a shallow clone didn't fetch is an error, never a first commit.
 - `src/workspace.rs`: `ci-setup workspace-cache`: the workspace members' build artifacts packed per main commit
   (`pack`/`unpack` a directory holding `ws.tar` and the checkout's `files` list, `trim` before the dependencies
   are saved), in both cargo layouts (up to 1.99 `.fingerprint/`/`build/`/`deps/` entries and 1.100
