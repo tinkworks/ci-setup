@@ -113,18 +113,21 @@ pub(crate) fn run(options: &Save, start: Instant) -> Result<(), Kind> {
     let trimmed =
         if options.trim && parts.iter().any(|found| found.part == "deps" && skipped(found).is_none()) { place.trim() } else { Ok(()) };
     let mut result = Ok(());
-    let done: Vec<(&str, Result<Done, Failure>)> = thread::scope(|s| {
-        let one = |found: &Found| match skipped(found) {
+    let one = |found: &Found| {
+        let saved = match skipped(found) {
             Some(why) => Ok(("skipped", format!("not saved: {why}"))),
             None if found.part == "deps" => trimmed.clone().and_then(|()| place.save(found)),
             None => place.save(found),
         };
-        let jobs: Vec<_> = parts.iter().map(|found| (found.part, s.spawn(move || one(found)))).collect();
-        jobs.into_iter().map(|(part, job)| (part, join(job))).collect()
-    });
-    for (part, saved) in done {
         let (word, why) = saved.as_ref().map_or_else(|f| ("failed", f.to_string()), |(word, _)| (*word, String::new()));
-        let saved = report(part, start, saved.map(|(_, note)| ((), note)));
+        (found.part, word, why, report(found.part, start, saved.map(|(_, note)| ((), note))))
+    };
+    let one = &one;
+    let done: Vec<_> = thread::scope(|s| {
+        let jobs: Vec<_> = parts.iter().map(|found| s.spawn(move || one(found))).collect();
+        jobs.into_iter().map(join).collect()
+    });
+    for (part, word, why, saved) in done {
         // The job's own work is done by now: whatever went wrong, only a cache is missing.
         if saved.is_err() && options.cache_failure == CacheFailure::Warn {
             say::warn(&format!("the {part} cache was not saved: {why}"));
