@@ -3835,7 +3835,7 @@ mod tools_cmd {
         let env_bad = [("GITHUB_SERVER_URL", job.releases()), ("PINNED_DIR", empty.to_str().expect("utf8").to_owned())];
         let env_bad = env_bad.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>();
         let out = tools_at(&job, &repo_bad, &["tools", "path", "tinkworks/lock-rules"], &env_bad);
-        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert_eq!(out.status.code(), Some(11), "{}", combined(&out));
         assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"), "{}", combined(&out));
         assert!(String::from_utf8_lossy(&out.stdout).is_empty());
         assert!(!empty.exists() || fs::read_dir(&empty).expect("read pin dir").next().is_none());
@@ -3847,7 +3847,7 @@ mod tools_cmd {
 
         let repo_missing = repo_with(&job, "repo-rules 9.9.9 -\n", &format!("{bad_sum}  repo-rules-{target}-v9.9.9.tar.gz\n"));
         let out = tools_at(&job, &repo_missing, &["tools", "path", "tinkworks/repo-rules"], &env_bad);
-        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert_eq!(out.status.code(), Some(5), "{}", combined(&out));
         assert!(String::from_utf8_lossy(&out.stderr).contains("could not download"), "{}", combined(&out));
 
         let bad_archive = b"not gzip".to_vec();
@@ -3855,7 +3855,7 @@ mod tools_cmd {
         let repo_tar = repo_with(&job, "one-unit 0.2.0 -\n", &format!("{bad_sum}  one-unit-{target}-v0.2.0.tar.gz\n"));
         job.release(&format!("tinkworks/one-unit/releases/download/v0.2.0/one-unit-{target}-v0.2.0.tar.gz"), bad_archive);
         let out = tools_at(&job, &repo_tar, &["tools", "path", "tinkworks/one-unit"], &env_bad);
-        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert_eq!(out.status.code(), Some(11), "{}", combined(&out));
         assert!(String::from_utf8_lossy(&out.stderr).contains("tar"), "{}", combined(&out));
     }
 
@@ -3915,6 +3915,124 @@ mod tools_cmd {
         assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
         assert!(custom.join("repo-rules").is_file());
         assert_eq!(job.path_additions().trim(), custom.display().to_string());
+    }
+
+    #[test]
+    fn tools_install_tells_a_failed_download_from_a_bad_archive() {
+        let Some(target) = TARGET else { return };
+        let job = Job::new("tools-install-codes");
+        let releases = job.releases();
+        let dir = job.dir.join("installed");
+        let install = |version: &str, sum: &str| {
+            let sums = format!("{sum}  repo-rules-{target}-v{version}.tar.gz\n");
+            let repo = repo_with(&job, &format!("repo-rules {version} -\n"), &sums);
+            let args = ["tools", "install", "--dir", dir.to_str().expect("utf8"), "repo-rules"];
+            let out = tools_at(&job, &repo, &args, &[("GITHUB_SERVER_URL", &releases)]);
+            assert!(!dir.join("repo-rules").exists(), "{}", combined(&out));
+            assert_eq!(job.path_additions(), "", "{}", combined(&out));
+            out
+        };
+        // A release whose archive holds another file.
+        let other = tool_archive("lock-rules", "0.4.0");
+        let sum = sha256(&other);
+        job.release(&format!("tinkworks/repo-rules/releases/download/v0.4.0/repo-rules-{target}-v0.4.0.tar.gz"), other);
+        for (version, sum, code, why) in [
+            ("9.9.9", "0".repeat(64), 5, "could not download"),
+            ("0.4.0", "0".repeat(64), 11, "SHA-256"),
+            ("0.4.0", sum, 11, "has no file repo-rules"),
+        ] {
+            let out = install(version, &sum);
+            assert_eq!(out.status.code(), Some(code), "{}", combined(&out));
+            assert!(combined(&out).contains(why), "{}", combined(&out));
+        }
+    }
+
+    const GOT: &str = "#!/bin/sh\necho \"got $*\"\nexit 7\n";
+
+    /// Runs `scripts/get-ci-setup.sh` in `repo`, with a `curl` that gives it `answer`, or fails, and notes its arguments.
+    fn get_ci_setup(job: &Job, repo: &Path, answer: Option<&[u8]>, args: &[&str]) -> Output {
+        let served = job.dir.join("served");
+        let _ = fs::remove_file(&served);
+        if let Some(bytes) = answer {
+            fs::write(&served, bytes).expect("write");
+        }
+        let curl = job.dir.join("bin/curl");
+        let script = "#!/bin/sh\necho \"$*\" >>\"$CURL_LOG\"\nwhile [ \"$1\" != -o ]; do shift; done\nexec cp \"$CURL_ANSWER\" \"$2\"\n";
+        fs::write(&curl, script).expect("write curl");
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = std::env::var("PATH").unwrap_or_default();
+        let mut command = Command::new("bash");
+        command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/get-ci-setup.sh")).args(args).current_dir(repo);
+        command.env("PATH", format!("{}:{path}", job.dir.join("bin").display())).env_remove("PINNED_DIR");
+        command.env("CURL_LOG", job.dir.join("curl.log")).env("CURL_ANSWER", &served).stdin(Stdio::null());
+        command.output().expect("run bash")
+    }
+
+    #[test]
+    fn get_ci_setup_downloads_checks_and_runs_the_pinned_binary() {
+        let Some(target) = TARGET else { return };
+        let job = Job::new("get-ci-setup");
+        let archive = archive_with(&job.dir, "ci-setup", GOT);
+        let sum = sha256(&archive);
+        let name = format!("ci-setup-{target}-v0.3.12.tar.gz");
+        let repo = repo_with(&job, "# pins\nci-setup 0.3.12 -\n", &format!("# sums\n{sum}  {name}\n"));
+
+        let out = get_ci_setup(&job, &repo, Some(&archive), &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        let bin = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        assert!(bin.is_absolute() && bin.ends_with(format!("target/tools/ci-setup-{sum}")), "{bin:?}");
+        let log = fs::read_to_string(job.dir.join("curl.log")).expect("curl.log");
+        assert!(log.contains(&format!("https://github.com/tinkworks/ci-setup/releases/download/v0.3.12/{name}")), "{log}");
+        assert!(log.contains("--proto =https"), "{log}");
+
+        // It is there now: no second download. Arguments and the exit code are passed on.
+        let out = get_ci_setup(&job, &repo, None, &["tools", "path", "a b"]);
+        assert_eq!(out.status.code(), Some(7), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "got tools path a b\n");
+        // `ci-setup tools path` finds the same file, so nothing is downloaded twice.
+        let out = tools_at(&job, &repo, &["tools", "path", "ci-setup"], &[("PINNED_DIR", ""), ("GITHUB_SERVER_URL", "http://127.0.0.1:1")]);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(Path::new(String::from_utf8_lossy(&out.stdout).trim()).file_name(), bin.file_name());
+        let left: Vec<_> = fs::read_dir(repo.join("target/tools")).expect("tools").map(|e| e.expect("entry").file_name()).collect();
+        assert_eq!(left, [bin.file_name().expect("name")]);
+    }
+
+    #[test]
+    fn get_ci_setup_runs_nothing_it_could_not_check() {
+        let Some(target) = TARGET else { return };
+        let job = Job::new("get-ci-setup-closed");
+        let good = archive_with(&job.dir, "ci-setup", GOT);
+        let other = archive_with(&job.dir, "other", GOT);
+        let name = format!("ci-setup-{target}-v0.3.12.tar.gz");
+        let line = |sum: &str| format!("{sum}  {name}\n");
+        let (pin, sum) = ("ci-setup 0.3.12 -\n", sha256(&good));
+        let zeros = "0".repeat(64);
+        for (what, tools, sums, answer, code) in [
+            ("a failed download", pin, line(&sum), None, 5),
+            ("another SHA-256", pin, line(&zeros), Some(&good[..]), 11),
+            ("a cut archive", pin, line(&sum), Some(&good[..good.len() / 2]), 11),
+            ("an empty answer", pin, line(&sum), Some(&b""[..]), 11),
+            ("no archive at all", pin, line(&sha256(b"not gzip")), Some(&b"not gzip"[..]), 11),
+            ("an archive without it", pin, line(&sha256(&other)), Some(&other[..]), 11),
+            ("no SHA-256", pin, String::new(), Some(&good[..]), 1),
+            ("one for another version", pin, line(&sum).replace("0.3.12", "0.3.11"), Some(&good[..]), 1),
+            ("a short SHA-256", pin, line(&sum[1..]), Some(&good[..]), 1),
+            ("two of them", pin, line(&sum) + &line(&zeros), Some(&good[..]), 1),
+            ("no version", "one-unit 0.2.0 -\n", line(&sum), Some(&good[..]), 1),
+            ("a line without a version", "ci-setup\n", line(&sum), Some(&good[..]), 1),
+            ("a version that is a path", "ci-setup ../0.3.12 -\n", line(&sum), Some(&good[..]), 1),
+        ] {
+            let repo = repo_with(&job, tools, &sums);
+            let out = get_ci_setup(&job, &repo, answer, &["--version"]);
+            assert_eq!(out.status.code(), Some(code), "{what}: {}", combined(&out));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{what}: {}", combined(&out));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("get-ci-setup: "), "{what}: {}", combined(&out));
+            let left = fs::read_dir(repo.join("target/tools")).map_or(0, Iterator::count);
+            assert_eq!(left, 0, "{what} left something behind");
+        }
+        let repo = repo_with(&job, pin, &line(&sum));
+        fs::remove_file(repo.join("ci/tools.sha256")).expect("remove");
+        assert_eq!(get_ci_setup(&job, &repo, Some(&good), &[]).status.code(), Some(1), "no file of sums");
     }
 
     #[test]

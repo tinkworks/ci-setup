@@ -36,7 +36,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   tag that exists already. The port of `scripts/pin-binary.sh` and `scripts/pin.js`.
 - `src/tools.rs`: `--tool` (from `tools.json`) and `ci-setup tools` (from `ci/tools.txt` and `ci/tools.sha256`):
   version and installer arguments, the checked binary `path`, and `install` onto `$GITHUB_PATH`; actionlint is a
-  pinned release of its own. A tool's failure is never only a warning.
+  pinned release of its own. A failed download is 5 there and a bad archive 11. A tool's failure is never only a warning.
 - `src/apt.rs`: `ci-setup apt <package>...`: the fast apt install (no recommends/fsync/pty/prompts/needrestart/man-db
   rebuild) with the image-index retry, the port of rust-build's `apt-install.sh`.
 - `src/services.rs`: `ci-setup services start|wait|tls`: Postgres majors and Valkey containers in the background, the
@@ -56,6 +56,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   machine. Needs git, node and python3.
 - `scripts/pinned-binary.sh`, `ci/tools.txt`, `ci/tools.sha256`: the released release-plan that the Release workflow
   and ci.yml's `scope` job run.
+- `scripts/get-ci-setup.sh`: gets the pinned ci-setup where there is none, for other repositories to copy. Its exit codes
+  are those of `ci-setup tools path`; it needs no other file of this repository.
 - `scripts/tool-pins.py`, `.github/workflows/tool-pins.yml`: `check` fails when a pin in `tools.json` isn't the tool's
   latest release or its SHA-256 isn't the release's, daily and on a pull request that changes the pins. `update` moves
   the pins. `ci/tools.txt` is not its: the template's copy.
