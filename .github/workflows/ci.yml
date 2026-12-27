@@ -89,7 +89,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -114,13 +114,13 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       # The released action, not this PR's (try.yml tests that): the gate must not depend on the code it checks.
-      - uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+      - uses: tinkworks/ci-setup@942d9da9bed2000b5e47b93f2f5128263db4f200 # v0.3.12
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # lock-rules compares a pull request's merge commit with its base
           skip: toolchain deps
           tools: lock-rules repo-rules
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
