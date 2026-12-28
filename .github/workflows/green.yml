@@ -1,0 +1,72 @@
+name: Green
+
+# Keeps the `green` branch at C, the newest `main` commit whose own CI run passed (release-plan
+# `advance`, its README "advance"), for what can only follow a branch tip: a deploy pipeline, a
+# dev image, or `git switch --detach origin/green` on a red main.
+#
+# It runs when a CI run on main finishes, and only after a green one: red and cancelled runs leave
+# the branch where it was. It moves the branch fast-forward only, never backwards and never by
+# rewriting it. Protect `green` so only the release App may push, and only fast-forward
+# (RELEASING.md, "Setting up a new tool"): that protection is what holds "never rewrites" for
+# everyone else too.
+on:
+  # Safe here: it runs only after a push run on main, checks out main's own code, and reads no
+  # artifact or input of the run that triggered it.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: green
+  cancel-in-progress: false
+
+jobs:
+  advance:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The App's key belongs to this environment, which only main can use. GitHub runs a `workflow_run` on the
+    # default branch, so it lets this job in. deployment: false leaves out the deployment record; the branch rule holds.
+    environment:
+      name: app-broker
+      deployment: false
+    steps:
+      # The App's token: only it may push `green`. `gather` below reads with the workflow's own.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+      # The checkout's credential is that token, so `advance`'s `git push` uses it. No artifact is
+      # uploaded, so the kept credential can't leak through one.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked]
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+      # release-plan at the version main pins (ci/tools.txt, ci/tools.sha256).
+      - id: plan
+        run: |
+          bin=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
+          echo "bin=$bin" >>"$GITHUB_OUTPUT"
+      - name: Advance green
+        env:
+          PLAN: ${{ steps.plan.outputs.bin }}
+          TIP: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # `advance` reads origin/green to fast-forward from; the checkout fetched only main.
+          if git ls-remote --exit-code --heads origin green >/dev/null; then
+            git fetch --no-tags origin +refs/heads/green:refs/remotes/origin/green
+          fi
+          # The list `pick` reads: main's first-parent commits from the tip, each with its own
+          # CI run's verdict. The tip's run is the one that just finished, green.
+          "$PLAN" gather pick --tip "$TIP" --commits "$RUNNER_TEMP/commits"
+          "$PLAN" advance --branch green --commits "$RUNNER_TEMP/commits"

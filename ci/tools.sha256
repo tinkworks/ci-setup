@@ -1,5 +1,5 @@
 # Pinned tools, copied from the template's ci/tools.txt and ci/tools.sha256 by the new-tool skill's
 # `releases.py pin`: bump them there and copy them out, never here. Read by scripts/pinned-binary.sh.
-8192f4f3a11d002312b2c40ca76646b56c2e1abf051d859b04c54bffea0eb875  release-plan-x86_64-unknown-linux-musl-v0.4.4.tar.gz
-17934dcb48a8967e9ad1adafae9206b886a865cf125532a69190cc8909b476c3  release-plan-aarch64-unknown-linux-musl-v0.4.4.tar.gz
-cb654a60b1d9e2d1fece533a5269d8ec9922db681cf6cb313cadc0abf4ca998b  release-plan-aarch64-apple-darwin-v0.4.4.tar.gz
+894610410996a1aa8deb18605d3ab3590d19299d0f71178dd03e29fc88d2395e  release-plan-x86_64-unknown-linux-musl-v0.5.0.tar.gz
+4e285430e7acff52951b9e4d6ab4a1700e59d561003f48924f0fe74ddfa2e9a7  release-plan-aarch64-unknown-linux-musl-v0.5.0.tar.gz
+adfd4652e852ccdf17d4e26883aecefc2c2538c8c30b2360a2f894be9f0e86b9  release-plan-aarch64-apple-darwin-v0.5.0.tar.gz
