@@ -2,19 +2,20 @@
 
 A release is started by hand: run the `Release` workflow on `main` (Actions, Release, Run workflow, or
 `gh workflow run release.yml`). It tags a commit that is already on `main`, exactly as it is, builds the binaries,
-makes the GitHub release, publishes the crate on crates.io, and opens a pull request that moves `main` to the next
-version. Nobody runs `cargo publish`, and no crates.io token is stored anywhere. Merging a pull request never
-releases anything.
+makes the GitHub release, publishes the crate on crates.io, updates the Homebrew formula, and opens a pull request
+that moves `main` to the next version. Nobody runs `cargo publish`, and no crates.io token is stored anywhere.
+Merging a pull request never releases anything.
 
-This file and `.github/workflows/release.yml` are the same in every tool made from tinkworks/rust-build. Change
-them there (`.claude/skills/new-tool/`) and copy them to all the tools with `releases.py add`, never in one tool
-alone.
+This file, `.github/workflows/release.yml` and `.github/workflows/green.yml` are the same in every tool made
+from tinkworks/rust-build. Change them there (`.claude/skills/new-tool/`) and copy them to all the tools with
+`releases.py add`, never in one tool alone.
 
-The workflow reads GitHub and writes to it; [release-plan](https://github.com/tinkworks/release-plan) makes its
-decisions, at the version `main`'s `ci/tools.txt` pins (0.4.4 or later): `gather` the lock, tag and CI facts
+The workflows read GitHub and write to it; [release-plan](https://github.com/tinkworks/release-plan) makes their
+decisions, at the version `main`'s `ci/tools.txt` pins (0.4.9 or later): `gather` the lock, tag and CI facts
 from GitHub, `lock` what to do about a lock, `pick` which commit to release, `bump --open-pr` the version `main`
-moves to and its pull request, `publish-crate` the crates.io trusted-publishing step, and, in `ci.yml`, `scope`
-whether the bump pull request only moves versions. Its README says exactly what each one answers.
+moves to and its pull request, `publish-crate` the crates.io trusted-publishing step, `brew` the Homebrew formula,
+and, in `ci.yml`, `scope` whether the bump pull request only moves versions. Its README says exactly what each one
+answers.
 
 ## Who decides
 
@@ -47,16 +48,18 @@ already higher.
    be above every tag. The release notes list the merges after C that are left out.
 2. **It takes the lock.** The lock is the branch `release-in-progress`, on a commit of its own: a child of C,
    with C's files, whose message names the run (`release lock: run <id>`). Creating it fails if it exists, so only
-   one release runs at a time. Every later job first checks that its run still holds the lock, and stops if not.
+   one release runs at a time. Every later job, but the two for Homebrew, first checks that its run still holds
+   the lock, and stops if not.
    A lock that is there already is first put to `release-plan lock` (see "When a release fails").
 3. **It checks C again, under the lock**, with `pick` on C alone and the tags GitHub has then. If a newer release
    went out in the meantime, the run deletes its lock and stops.
 4. **It builds** the three archives, and the crate from its package.
 5. **It tags C** `v<version>`, with the App's token, then makes the GitHub release. The tag is annotated
    `release: run <id>`: on GitHub a job can push a tag and still fail, so only the tag says which run released a
-   version, and a later run asks it. A tool with an action (a `binary.json` and `scripts/pin-binary.sh`) tags C's
-   pinning child instead: C with only `binary.json` changed to this version and the archives' checksums, which
-   can't be in the tree they are built from. Whoever pins `@v<version>` runs that release's binary.
+   version, and a later run asks it. A tool with an action (a `binary.json` and a built `pin` subcommand, as
+   ci-setup has) tags C's pinning child instead: C with only `binary.json` changed to this version and the
+   archives' checksums, which can't be in the tree they are built from. Whoever pins `@v<version>` runs that
+   release's binary.
 6. **It publishes the crate** on crates.io. A version that is already there is skipped.
 7. **It opens the bump pull request** from the branch `release-bump`, written on `main`'s tip as it is then.
    `release-plan bump` moves the version to the higher of `main`'s and the released one's next patch
@@ -66,8 +69,47 @@ already higher.
    `binary.json` only to the copy at the highest tag), so it can merge while `main` is red; anything else in it,
    or a `main` whose release-plan has no `scope`, gets a full CI run.
 
+Beside steps 6 and 7, once the GitHub release is out, two jobs update the tool's formula in
+[tinkworks/homebrew-tap](https://github.com/tinkworks/homebrew-tap), for a stable version only:
+
+- `formula` renders it with `release-plan brew` from the published archives' checksums, with the description in the
+  tap's README and the license in C's `Cargo.toml`, and runs the tap's `scripts/check.sh names` on it. A tool the tap
+  doesn't have gets a warning and no formula: its first one is a pull request in the tap.
+- `homebrew` pushes it to the tap's `main`. Only this job has the tap's token, from the environment `release`. It
+  leaves a formula of a newer version alone, and pushes nothing when the tap has this one already.
+
+The release doesn't depend on them: when one fails, the run is green all the same, with an error on the job.
+
 The lock stays until `main` carries a version above the released one. Merge the bump pull request; the next
 dispatch sees that and deletes the lock. A release whose bump changes nothing deletes it at once.
+
+## Sizing the limits
+
+GitHub keeps one running and one waiting CI run on `main`, and a newer push cancels the waiting one. So when
+merges come faster than CI finishes, one commit gets a verdict per CI duration, however many merge. Just before
+a run finishes, the newest commit with a verdict is up to two CI durations old, and each red run in a row adds
+one more.
+
+- `RELEASE_MAX_HOURS`: at least (2 + the red runs in a row you accept) × the CI duration.
+- `RELEASE_MAX_COMMITS`: at least the merges per hour × `RELEASE_MAX_HOURS`, so the hours decide.
+
+For example, with a CI of 100 minutes, 18 merges an hour and two red runs in a row accepted, that is
+4 × 100 minutes, so 7 hours, and 18 × 7 = 126 commits. The default of 10 commits is 33 minutes of merges there,
+less than one CI run, so it would almost never find a green commit.
+
+In a busy repository, rely on the hours: they bound how old a release can be, while a number of commits means
+less time the faster `main` moves. In a quiet one, the defaults do. Wider limits only accept older evidence; a
+shorter CI gives newer. `pick` reads one CI run per commit it walks, so a very high commit limit costs API calls
+while `main` is red.
+
+## The green branch
+
+`green` follows C between releases. After every green CI run on `main`, the `Green` workflow runs
+`release-plan gather pick` and `advance --branch green`, so `origin/green` holds the newest commit whose own CI
+run passed. A red or cancelled run leaves it where it was; it moves fast-forward only, never backwards and never
+by rewriting. It is for what can follow only a branch tip: a deploy pipeline, a dev image, or
+`git switch --detach origin/green` while `main` is red. Anything that can take a SHA or a tag should use the
+release instead.
 
 ## When a release fails
 
@@ -103,8 +145,12 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
   hasn't merged: merge it, or raise the version on `main`.
 - **A failure after the tag** (the GitHub release, crates.io or the bump): the version is out, or partly. Re-run
   the failed jobs of that run (`gh run rerun <run id> --failed`), or dispatch again, which does the same. The tag
-  step counts a tag that names its run as done, the GitHub release gets its files again, and crates.io skips a
+  step counts a tag that names its run as done, a published GitHub release keeps its files, and crates.io skips a
   version it has.
+- **`formula` or `homebrew` failed:** the release is out and the tap still has the version before. The run counts as
+  passed, so the next dispatch doesn't run the job again. Fix the cause and re-run that job:
+  `gh run rerun --job <job id>`, with the id from `gh run view <run id> --json jobs`. Re-running `formula` runs
+  `homebrew` too. The next release updates the formula as well.
 - **The bump pull request conflicts, or `main` moved under it:** re-run that run's `bump` job, or dispatch again,
   which does it while the lock is held. It is written again on the new tip.
 - **A runner died, or a run was cancelled:** the next dispatch finds the finished run's lock. Without its tag, it
@@ -118,15 +164,17 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
 - **A bad version is out:** release a fixed one. The owner can `cargo yank` the bad one, which keeps new projects
   from picking it up.
 
-A pull request that changes `release.yml` runs it as a dry run: it builds everything at the pull request and
-takes no lock, makes no tag and publishes nothing.
+A pull request that changes `release.yml` runs it as a dry run: it builds everything at the pull request, renders the
+Homebrew formula and checks it, takes no lock, makes no tag and publishes nothing.
 
 ## Setting up a new tool
 
 Once, by the owner:
 
 1. On GitHub, protect `main` the same way as the other tools, and turn on "Automatically delete head branches"
-   (Settings, General), so `release-bump` goes when its pull request merges.
+   (Settings, General), so `release-bump` goes when its pull request merges. Add a ruleset for `green` too: only
+   the release App may push, and only fast-forward (`Green` never rewrites it; the ruleset is what holds that for
+   everyone else).
 2. Install the organization's GitHub App on the repository, with contents and pull requests read and write. Then,
    before these files are merged and before the first dispatch, add an environment called `app-broker` that only the
    branch `main` can use, with no reviewers and no custom protection rule: GitHub silently creates a missing one on
@@ -137,8 +185,9 @@ Once, by the owner:
 3. Add a tag ruleset for `v*` that refuses moving or deleting a tag, and lets the App create one. The release
    makes annotated tags; don't tag a version by hand.
 4. Add an environment called `crates-io` that only `main` can use.
-5. Pin release-plan 0.4.4 or later in `ci/tools.txt` (`releases.py pin`).
-6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24).
+5. Pin release-plan 0.4.9 or later in `ci/tools.txt` (`releases.py pin`).
+6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24). See "Sizing the
+   limits".
 7. Merge the release files with version 0.1.0 and dispatch Release. It makes the GitHub release, and only warns
    about crates.io: trusted publishing can't create a crate.
 8. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day.
@@ -146,3 +195,9 @@ Once, by the owner:
 9. In the crate's settings on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
    environment `crates-io`. Then turn on "Require trusted publishing for all new versions", so that a leaked token
    can't publish.
+10. For Homebrew, add an environment called `release` that only `main` can use (not `v*` tags: anybody who can push
+    can make one, on a commit with a changed workflow), without required reviewers or a wait timer: the run would
+    wait for them, and the next dispatch refuses until it has finished. Put the secret `HOMEBREW_TAP_TOKEN` in it, a
+    fine-grained token with contents read and write on tinkworks/homebrew-tap only, and not in the repository's or
+    the organization's secrets, which a workflow on any branch can read. Then add the first formula and its README
+    row to the tap with a pull request there. Releases update it from then on.

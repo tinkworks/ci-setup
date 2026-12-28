@@ -6,14 +6,15 @@ name: Release
 # a pull request that moves main to the next version. RELEASING.md says what each failure means.
 #
 # One release at a time: the lock is the branch release-in-progress, on a commit of its own (a child of C,
-# same tree, message `release lock: run <run id>`). Every job after `pick` checks that this run still holds
-# it, and a run deletes only its own lock, compare-and-set. The tag v<version> is annotated
+# same tree, message `release lock: run <run id>`). Every job after `pick` but the two for Homebrew checks that
+# this run still holds it, and a run deletes only its own lock, compare-and-set. The tag v<version> is annotated
 # `release: run <run id>`: only the tag says which run released a version. A failure before the tag exists
 # deletes the lock; after, it stays, and the next dispatch finishes that release first. The lock goes once
 # main carries a version above the released one: the next dispatch deletes it.
 #
 # The workflow reads GitHub and writes to it; release-plan (pinned in main's ci/tools.txt, never C's) makes the
-# decisions: `lock` what to do about a lock, `pick` which commit is C, `bump` main's next version.
+# decisions: `lock` what to do about a lock, `pick` which commit is C, `bump` main's next version. `brew` renders
+# the Homebrew formula.
 #
 # A pull request that touches this file builds everything and publishes nothing: no lock, no tag.
 #
@@ -22,6 +23,10 @@ name: Release
 #
 # crates.io uses trusted publishing: no stored token. Trusted publishing can't create a crate, so the first
 # version is published by hand; until then the crates-io job only warns.
+#
+# The Homebrew formula in tinkworks/homebrew-tap follows each stable release (`formula`, `homebrew`). The secret
+# HOMEBREW_TAP_TOKEN can write there and nowhere else. Its place is the environment `release`, which only main can
+# use, and only `homebrew` names that environment. A failure there fails nothing else.
 on:
   pull_request:
     paths: [.github/workflows/release.yml]
@@ -406,9 +411,10 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo package --locked
 
-  # The tag, then the GitHub release. A tool with an action (binary.json and scripts/pin-binary.sh) tags C's
-  # pinning child instead: C with only binary.json changed to this version's checksums, which can't be in the
-  # tree they are built from. The tag is made with the App's token, which the tag ruleset allows.
+  # The tag, then the GitHub release. A tool with an action (binary.json) tags C's pinning child instead:
+  # C with only binary.json changed to this version's checksums, which can't be in the tree they are built
+  # from. The built tool's `pin` subcommand makes that child (ci-setup's src/pin.rs is the pattern). The tag
+  # is made with the App's token, which the tag ruleset allows.
   release:
     needs: [pick, build, package]
     if: needs.pick.outputs.dry == 'false'
@@ -421,6 +427,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.pick.outputs.name }}
       C: ${{ needs.pick.outputs.c }}
       VERSION: ${{ needs.pick.outputs.version }}
       TAG: v${{ needs.pick.outputs.version }}
@@ -440,9 +447,9 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      # Optional. The built ci-setup makes the pinning commit (or reuses the tag's, if the tag exists already)
-      # and writes sha=<commit> to $GITHUB_OUTPUT. It writes into a file of its own here, so the sha is checked
-      # before it becomes this step's output: a tool with an action never tags C itself.
+      # Optional. The built tool's `pin` subcommand makes the pinning commit (or reuses the tag's, if the tag
+      # exists already) and writes sha=<commit> to $GITHUB_OUTPUT. It writes into a file of its own here, so
+      # the sha is checked before it becomes this step's output: a tool with an action never tags C itself.
       - id: pin
         run: |
           set -euo pipefail
@@ -451,11 +458,11 @@ jobs:
             : >"$out"
             bindir="$RUNNER_TEMP/pin-bin"
             mkdir -p "$bindir"
-            tar -xzf "dist/ci-setup-x86_64-unknown-linux-musl-v$VERSION.tar.gz" -C "$bindir"
-            GITHUB_OUTPUT=$out "$bindir/ci-setup" pin "$VERSION" "$C" dist | tee "$RUNNER_TEMP/pin-stdout"
+            tar -xzf "dist/$NAME-x86_64-unknown-linux-musl-v$VERSION.tar.gz" -C "$bindir"
+            GITHUB_OUTPUT=$out "$bindir/$NAME" pin "$VERSION" "$C" dist | tee "$RUNNER_TEMP/pin-stdout"
             sha=$(sed -n 's/^sha=//p' "$out" "$RUNNER_TEMP/pin-stdout" | tail -1)
             if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::ci-setup pin gave no sha=<pinning commit> (got '${sha}'): not tagging C without its binary.json"
+              echo "::error::$NAME pin gave no sha=<pinning commit> (got '${sha}'): not tagging C without its binary.json"
               exit 1
             fi
             echo "sha=$sha" >>"$GITHUB_OUTPUT"
@@ -505,15 +512,28 @@ jobs:
           OVERRIDE: ${{ inputs.override }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          # `true` for a draft, `false` once published. Not `gh release view`: gh 2.105 and later can also say
+          # "release not found" when GitHub fails to answer. Here no answer stops the step.
+          is_draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          if [[ "$is_draft" == *false* ]]; then
+            echo "$TAG is published already: its files stay, also if this run built others." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if [[ -n "$is_draft" ]]; then
+            echo "::warning::there is a draft of $TAG already, from a run that was stopped or by hand: it isn't used, delete it"
           fi
           notes=""
           if [[ -n "$OVERRIDE" ]]; then notes+="Released from a commit further behind main than usual: $OVERRIDE"$'\n\n'; fi
           left=$(gh api "repos/$GITHUB_REPOSITORY/compare/$C...$TIP" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])')
           if [[ -n "$left" ]]; then notes+="Not in this release, merged after it and not yet green on main:"$'\n\n'"$left"$'\n\n'; fi
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes" --generate-notes
+          # A draft of its own, published by its id. Not by `gh release create` without --draft: if GitHub's answer to
+          # the publishing gets lost, that deletes what it published. With the tag: gh's `release edit` says that a call without it
+          # takes the tag off.
+          url=$(gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --notes "$notes" --generate-notes)
+          id=$(URL=$url gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.html_url == env.URL) | .id')
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::can't find the new draft $url: rerun the job"; exit 1; }
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f "tag_name=$TAG" --jq '"published: " + .html_url'
 
   crates-io:
     needs: [pick, release]
@@ -545,6 +565,156 @@ jobs:
           set -euo pipefail
           PLAN=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
           "$PLAN" publish-crate --name "$NAME" --version "$VERSION"
+
+  # The Homebrew formula in tinkworks/homebrew-tap, for a stable version of a tool that the tap has already. Two jobs:
+  # this one renders it and runs the tap's own check, without the tap's token; `homebrew` pushes it. The release never
+  # waits for them: nothing needs them, `unlock` doesn't either, and with continue-on-error a failure leaves the run
+  # green, so the next dispatch doesn't take the release for a failed one. They don't ask for the lock: a re-run after
+  # it is gone is fine, since the checksums are the published ones and `homebrew` never goes back a version.
+  # A pull request that touches this file renders the formula too, from what it built, and there a failure counts.
+  formula:
+    needs: [pick, build, release]
+    if: >-
+      ${{ !cancelled() && !contains(needs.pick.outputs.version, '-') && (needs.release.result == 'success' ||
+      (needs.pick.outputs.dry == 'true' && needs.build.result == 'success')) }}
+    continue-on-error: ${{ needs.pick.outputs.dry == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      # What `homebrew` goes by: with continue-on-error, this job's result is success even when it fails.
+      ready: ${{ steps.check.outputs.ready }}
+    env:
+      NAME: ${{ needs.pick.outputs.name }}
+      TAG: v${{ needs.pick.outputs.version }}
+    steps:
+      # The commit this workflow is from, for its release-plan: C's can be older and have no `brew`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ci
+            scripts
+      - if: needs.pick.outputs.dry == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      # What people download, not what this run built: a re-run can have built other archives.
+      - name: Published files
+        if: needs.pick.outputs.dry == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases"
+          mkdir dist
+          assets=$(gh api "$api/tags/$TAG" --jq '.assets[] | "\(.id) \(.name)"')
+          while read -r id file; do
+            gh api -H "Accept: application/octet-stream" "$api/assets/$id" </dev/null >"dist/$file"
+          done <<<"$assets"
+      # The description is the tap's: its check wants the one in its README. The license is C's Cargo.toml's.
+      - name: Render the formula
+        id: render
+        env:
+          GH_TOKEN: ${{ github.token }}
+          C: ${{ needs.pick.outputs.c }}
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/homebrew-tap"
+          git clone -q https://github.com/tinkworks/homebrew-tap.git "$tap"
+          row="| [\`$NAME\`](https://github.com/$GITHUB_REPOSITORY) | "
+          desc=$(awk -v row="$row" 'index($0, row) == 1 { s = substr($0, length(row) + 1); sub(/ \|.*/, "", s); print s }' "$tap/README.md")
+          if [[ -z "$desc" && ! -e "$tap/Formula/$NAME.rb" ]]; then
+            echo "::warning::tinkworks/homebrew-tap has no $NAME: no formula to update. A pull request there adds the first one."
+            exit 0
+          fi
+          [[ -n "$desc" ]] || { echo "::error::the tap has Formula/$NAME.rb, but its README has no row that starts with: $row"; exit 1; }
+          plan=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
+          mkdir "$RUNNER_TEMP/c" formula
+          gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$C" -H 'Accept: application/vnd.github.raw' >"$RUNNER_TEMP/c/Cargo.toml"
+          # The archives `build` makes: none for Intel Macs, and only the binary in each.
+          "$plan" -C "$RUNNER_TEMP/c" brew --tag "$TAG" --repo "$GITHUB_REPOSITORY" --sums "$PWD/dist" \
+            --binary "$NAME" --desc "$desc" --no-intel-mac --no-readme --out "$PWD/formula/$NAME.rb"
+          cat "formula/$NAME.rb"
+          echo "rendered=true" >>"$GITHUB_OUTPUT"
+      # Before anything of the tap's runs, so `homebrew` pushes the formula as it was rendered here.
+      - if: steps.render.outputs.rendered == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula
+          path: formula
+          if-no-files-found: error
+          overwrite: true # by a re-run of this job
+          retention-days: 30 # as long as a failed job can be re-run
+      - name: The tap's check
+        id: check
+        if: steps.render.outputs.rendered == 'true'
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/homebrew-tap"
+          cp "formula/$NAME.rb" "$tap/Formula/$NAME.rb"
+          bash "$tap/scripts/check.sh" names
+          echo "ready=true" >>"$GITHUB_OUTPUT"
+
+  # Pushes that formula. The only job with the tap's token, never in a pull request's run, and it runs nothing of the
+  # tap's: only git, on a clone of its own. Files in the tap can still steer git-lfs, which GitHub's runners set up for
+  # git: .gitattributes makes it add a pre-push hook, .lfsconfig names the host that hook logs in to. So no hooks, and
+  # only github.com gets the token.
+  homebrew:
+    needs: [pick, formula]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.formula.outputs.ready == 'true' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-formula
+          path: formula
+      # git asks the helper for the token, so it is in no argument and no file.
+      - name: Push the formula
+        env:
+          NAME: ${{ needs.pick.outputs.name }}
+          TAG: v${{ needs.pick.outputs.version }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" ]] || { echo "::error::HOMEBREW_TAP_TOKEN is not set in the environment release (RELEASING.md, Setting up a new tool)"; exit 1; }
+          new="$PWD/formula/$NAME.rb"
+          file="Formula/$NAME.rb"
+          tap="$RUNNER_TEMP/homebrew-tap"
+          git clone -q https://github.com/tinkworks/homebrew-tap.git "$tap"
+          cd "$tap"
+          # An older release that is run again leaves a newer formula alone. The version is in the archives' URLs.
+          if [[ -e "$file" ]]; then
+            has=$(sed -n 's|^ *url ".*/releases/download/v\([^/]*\)/.*|\1|p' "$file" | sort -u)
+            stable='^[0-9]+\.[0-9]+\.[0-9]+$'
+            [[ "$has" =~ $stable && "${TAG#v}" =~ $stable ]] || {
+              echo "::error::can't tell whether $TAG is older than the tap's $file, whose URLs have the version '${has//$'\n'/ }'"
+              exit 1
+            }
+            newest=$(printf '%s\n' "$has" "${TAG#v}" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+            if [[ "$newest" != "${TAG#v}" ]]; then
+              echo "::warning::the tap has $NAME $has, newer than $TAG: nothing pushed"
+              exit 0
+            fi
+          fi
+          cp "$new" "$file"
+          git add "$file"
+          if git diff --cached --quiet; then echo "The tap has $NAME $TAG already." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "$NAME $TAG"
+          # shellcheck disable=SC2016 # the helper's shell expands it
+          helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git -c core.hooksPath=/dev/null -c credential.helper= -c credential.https://github.com.helper="$helper" \
+            push -q origin HEAD || {
+            echo "::error::couldn't push to tinkworks/homebrew-tap; if its main moved in between, re-run this job"
+            exit 1
+          }
+          echo "Pushed $NAME $TAG to tinkworks/homebrew-tap." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The pull request that moves main past the release, written on main's tip as it is now (a re-run writes it
   # again on the new tip): `release-plan bump` sets the version to the higher of main's and the next patch and
