@@ -867,6 +867,8 @@ fn tool_archive(name: &str, version: &str) -> Vec<u8> {
     let file = dir.join(name);
     fs::write(&file, format!("#!/bin/sh\necho {name} {version}\n")).expect("write");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+    // The archive holds the file's time: without a fixed one, the same archive made a second later has another SHA-256.
+    fs::File::open(&file).and_then(|f| f.set_modified(std::time::UNIX_EPOCH)).expect("time");
     let out = Command::new("tar").args(["-czf", "-", "-C"]).arg(&dir).arg(name).output().expect("run tar");
     assert!(out.status.success());
     fs::remove_dir_all(&dir).expect("remove");

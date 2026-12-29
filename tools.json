@@ -2,11 +2,11 @@
   "releases": "https://github.com/tinkworks",
   "tools": {
     "ci-verdict": {
-      "version": "0.5.0",
+      "version": "0.5.1",
       "sha256": {
-        "x86_64-unknown-linux-musl": "704c5ad8a817da5924dbf99c878f56127d6c00a0dfda910763781f759e5cd10e",
-        "aarch64-unknown-linux-musl": "7138c4aa2b63a294fc13965b6bcf4f8598d34edafda08703e0febd6bc2e82c7a",
-        "aarch64-apple-darwin": "303cde6c2bce520e6d26b5f74b8eab90cb9cfc7112638698fcb97f2c4827ea0d"
+        "x86_64-unknown-linux-musl": "6cfd1e907bc62a1906ad13a6071713e6cbbd0564a484d2cc3f8a1719dfdf9dad",
+        "aarch64-unknown-linux-musl": "78571884a791ff6eb4d9e9e59864c425417f91e6da83fc26f445a5497174ac26",
+        "aarch64-apple-darwin": "2ee2bd914215b663833d3f67601c829f80e381c1f00091ca4eed0e7fab8eb779"
       }
     },
     "lock-rules": {
@@ -26,11 +26,11 @@
       }
     },
     "release-plan": {
-      "version": "0.5.0",
+      "version": "0.5.1",
       "sha256": {
-        "x86_64-unknown-linux-musl": "894610410996a1aa8deb18605d3ab3590d19299d0f71178dd03e29fc88d2395e",
-        "aarch64-unknown-linux-musl": "4e285430e7acff52951b9e4d6ab4a1700e59d561003f48924f0fe74ddfa2e9a7",
-        "aarch64-apple-darwin": "adfd4652e852ccdf17d4e26883aecefc2c2538c8c30b2360a2f894be9f0e86b9"
+        "x86_64-unknown-linux-musl": "2f17ff39b38e5bd6d6623a108f16b365ecd78d84c4fc64ba0075b5813e6f4682",
+        "aarch64-unknown-linux-musl": "312cf5e97e0eec94f2dc33d683cc215e91c28f3dff06d36dab72913d673dcc7b",
+        "aarch64-apple-darwin": "a01391455f3db153efbeb2f6e3e94ec13a9c74235c396d68d9098a9e34272c2f"
       }
     },
     "repo-rules": {
