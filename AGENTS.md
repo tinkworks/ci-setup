@@ -57,7 +57,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `tests/cli.rs`, `tests/fake/`: the built binary, the action and `scripts/tool-pins.py` against a fake GitHub on this
   machine. Needs git, node and python3.
 - `scripts/pinned-binary.sh`, `ci/tools.txt`, `ci/tools.sha256`: the released release-plan that the Release workflow
-  and ci.yml's `scope` job run.
+  and ci.yml's `scope` job run, and the released nagz that ci.yml's `policy` job runs on a pull request (advisory).
 - `scripts/get-ci-setup.sh`: gets the pinned ci-setup where there is none, for other repositories to copy. Its exit codes
   are those of `ci-setup tools path`; it needs no other file of this repository.
 - `scripts/tool-pins.py`, `.github/workflows/tool-pins.yml`: `check` fails when a pin in `tools.json` isn't the tool's
@@ -97,9 +97,10 @@ write more because a job would otherwise lose its cache.
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos, and three of the sibling tools:
+CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos, and four of the sibling tools:
 [repo-rules](https://github.com/tinkworks/repo-rules) on `repo-rules.toml`, on a pull request
-[lock-rules](https://github.com/tinkworks/lock-rules), which shows what it does to `Cargo.lock`, and on the release's
+[lock-rules](https://github.com/tinkworks/lock-rules), which shows what it does to `Cargo.lock`, and
+[nagz](https://github.com/tinkworks/nagz) on what it adds (advisory: it never fails the job), and on the release's
 bump pull request [release-plan](https://github.com/tinkworks/release-plan) `scope`, which skips the build when it only
 moves versions. `ci` is the one check to require.
 
