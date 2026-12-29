@@ -1,3 +1,4 @@
 # Pinned tools, copied from the template's ci/tools.txt and ci/tools.sha256 by the new-tool skill's
 # `releases.py pin`: bump them there and copy them out, never here. Read by scripts/pinned-binary.sh.
+nagz                   0.1.0     -
 release-plan           0.5.0     -

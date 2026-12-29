@@ -1,5 +1,8 @@
 # Pinned tools, copied from the template's ci/tools.txt and ci/tools.sha256 by the new-tool skill's
 # `releases.py pin`: bump them there and copy them out, never here. Read by scripts/pinned-binary.sh.
+3639f230845bba6a4613dbea1ecae376d2bc992128beff930b8c140f6cd6702c  nagz-x86_64-unknown-linux-musl-v0.1.0.tar.gz
+80a17d556d89291291310c04a43a22e9879efbfc399c8ac0936dbe186d9fa090  nagz-aarch64-unknown-linux-musl-v0.1.0.tar.gz
+e74b77fe365b7050b2198f12481b5b202250891ddcc0dffd4a8c0616be20580f  nagz-aarch64-apple-darwin-v0.1.0.tar.gz
 894610410996a1aa8deb18605d3ab3590d19299d0f71178dd03e29fc88d2395e  release-plan-x86_64-unknown-linux-musl-v0.5.0.tar.gz
 4e285430e7acff52951b9e4d6ab4a1700e59d561003f48924f0fe74ddfa2e9a7  release-plan-aarch64-unknown-linux-musl-v0.5.0.tar.gz
 adfd4652e852ccdf17d4e26883aecefc2c2538c8c30b2360a2f894be9f0e86b9  release-plan-aarch64-apple-darwin-v0.5.0.tar.gz
