@@ -1930,15 +1930,22 @@ mod prune {
         assert!(profile.join(format!("build/foo/{OLD}")).exists());
     }
 
-    /// Cargo's own layout, whichever toolchains this machine has: the pinned one, and 1.99.1's if rustup has it. A
-    /// toolchain that isn't installed is left out.
+    /// Cargo's own layout, whichever toolchains this machine has: the pinned one, and 1.99.1's and 1.100.1's if
+    /// rustup has them. A toolchain that isn't installed is left out.
     #[test]
     fn what_real_cargo_builds_is_pruned_and_the_next_build_compiles_nothing() {
         let installed =
             Command::new("rustup").args(["toolchain", "list"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         let installed = installed.unwrap_or_default();
         let mut tried = 0;
-        for version in ["1.99.1", "1.100.1"] {
+        let pinned = include_str!("../rust-toolchain.toml")
+            .lines()
+            .find_map(|line| line.strip_prefix("channel = "))
+            .expect("channel")
+            .trim_matches('"');
+        let mut versions = vec!["1.99.1", "1.100.1", pinned];
+        versions.dedup();
+        for version in versions {
             if !installed.lines().any(|line| line.starts_with(version)) {
                 continue;
             }
@@ -1946,7 +1953,7 @@ mod prune {
             real_cargo(version);
         }
         // The pinned toolchain is always there under rustup: nothing tried would be a test that proved nothing.
-        assert!(tried > 0, "none of 1.99.1 and 1.100.1 is installed under rustup: {installed}");
+        assert!(tried > 0, "none of 1.99.1, 1.100.1 and {pinned} is installed under rustup: {installed}");
     }
 
     /// The host's triple, for a `target/<triple>/` directory that needs no other target installed.
